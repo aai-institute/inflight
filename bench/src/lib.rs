@@ -7,8 +7,8 @@ pub mod pair;
 
 /// The loops timed, by the library's names.
 pub const LOOPS: [&str; 4] = ["for_each_chunk", "map_chunks", "fold_tree", "places"];
-/// Items in each loop's input.
-pub(crate) const SIZES: [usize; 2] = [1 << 20, 1 << 24];
+/// Items in each loop's input: not powers of two, so `fold_tree`'s splits are not all even.
+pub(crate) const SIZES: [usize; 2] = [1_000_000, 16_000_000];
 /// The budgets each loop runs under, as [`count`] reads them.
 pub(crate) const BUDGETS: [&str; 2] = ["All", "Count(3)"];
 /// The fewest items a task of the chunk loops takes.
@@ -61,12 +61,13 @@ pub(crate) fn keys(n: usize) -> Vec<u32> {
 }
 
 /// What the loops computed at one size.
+#[derive(PartialEq, Eq)]
 pub struct Outputs {
     /// What `for_each_chunk` writes.
     pub written: Vec<u32>,
     /// `map_chunks`'s sum per chunk.
     pub sums: Vec<u64>,
-    /// `fold_tree`'s total.
+    /// The bits of `fold_tree`'s float total, which follows the tree's shape.
     pub total: u64,
     /// What `places` places.
     pub placed: Vec<u32>,
@@ -82,6 +83,16 @@ impl Outputs {
             total: 0,
             placed: vec![0; n],
         }
+    }
+
+    /// What the library promises of these outputs under `budget`, to compare bit for bit: all of
+    /// them, but under `All`, whose cut is adaptive, `map_chunks`'s sums by their total alone.
+    #[must_use]
+    pub(crate) fn promised(mut self, budget: &str) -> Self {
+        if count(budget).is_none() {
+            self.sums = vec![self.sums.iter().sum()];
+        }
+        self
     }
 }
 
@@ -110,10 +121,15 @@ macro_rules! loops {
                         c.iter().map(|&k| u64::from(k)).sum::<u64>()
                     });
                 }
+                // Each node halves its left subtree's total before adding the right's, which
+                // weighs each leaf by where it sits: any change of the tree's shape changes the
+                // total.
                 "fold_tree" => {
-                    let leaf =
-                        |(_, c): (usize, &[u32])| c.iter().map(|&k| u64::from(k)).sum::<u64>();
-                    out.total = t.fold_tree(Blocks::new(keys, BLOCK_LEN), leaf, |a, b| a + b);
+                    let leaf = |(_, c): (usize, &[u32])| {
+                        c.iter().map(|&k| u64::from(k)).sum::<u64>() as f64
+                    };
+                    let total = t.fold_tree(Blocks::new(keys, BLOCK_LEN), leaf, |a, b| a / 2.0 + b);
+                    out.total = total.to_bits();
                 }
                 "places" => {
                     let mask = (N_BUCKETS - 1) as u32;

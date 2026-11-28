@@ -20,6 +20,8 @@ const BENCH: &str = env!("CARGO_MANIFEST_DIR");
 struct Rounds {
     /// The fastest sample per round, base and candidate.
     fastest: [Vec<u128>; 2],
+    /// Rounds whose results differ between base and candidate.
+    differ: usize,
 }
 
 fn main() {
@@ -60,11 +62,13 @@ fn main() {
         log.write_all(text.as_bytes()).unwrap();
         for line in text.lines() {
             // The fields as `pair` writes them, every one expected.
-            let (mut key, mut ns) = (Vec::new(), [None, None]);
+            let (mut key, mut ns, mut differ) = (Vec::new(), [None, None], None);
             for field in line.strip_prefix("pair ").expect("a pair line").split(' ') {
                 match field.split_once('=').expect("fields as key=value") {
                     ("loop" | "n" | "pool" | "budget", _) => key.push(field),
                     ("calls", _) => {}
+                    ("results", "same") => differ = Some(false),
+                    ("results", "differ") => differ = Some(true),
                     ("base_ns", v) => ns[0] = Some(min(v)),
                     ("candidate_ns", v) => ns[1] = Some(min(v)),
                     (k, _) => panic!("no field {k} in a pair line"),
@@ -75,6 +79,7 @@ fn main() {
             for (fastest, ns) in config.fastest.iter_mut().zip(ns) {
                 fastest.push(ns.expect("both versions' samples"));
             }
+            config.differ += usize::from(differ.expect("the results compared"));
         }
         let elapsed = run.elapsed().as_secs_f64();
         eprintln!(
@@ -189,11 +194,18 @@ fn hodges_lehmann(d: &[f64]) -> (f64, f64, f64) {
 
 fn report(configs: &BTreeMap<String, Rounds>) {
     println!(
-        "{:52} {:>11} {:>7} {:>17} {:>6}",
+        "{:52} {:>11} {:>7} {:>17} {:>6} results",
         "configuration", "base_min_us", "B/A", "99% interval", "flag"
     );
-    let mut flagged = 0;
-    for (key, Rounds { fastest: [a, b] }) in configs {
+    let (mut flagged, mut differ) = (0, 0);
+    for (
+        key,
+        Rounds {
+            fastest: [a, b],
+            differ: rounds_differ,
+        },
+    ) in configs
+    {
         let d: Vec<f64> = (a.iter().zip(b))
             .map(|(&a, &b)| (b as f64 / a as f64).ln())
             .collect();
@@ -205,12 +217,21 @@ fn report(configs: &BTreeMap<String, Rounds>) {
             _ => "",
         };
         flagged += usize::from(!flag.is_empty());
+        differ += usize::from(*rounds_differ > 0);
         println!(
-            "{key:52} {:>11.1} {:>7.3} {:>17} {flag:>6}",
+            "{key:52} {:>11.1} {:>7.3} {:>17} {flag:>6} {}",
             base / 1e3,
             est.exp(),
             format!("[{:.3}..{:.3}]", lo.exp(), hi.exp()),
+            if *rounds_differ == 0 {
+                "same"
+            } else {
+                "differ"
+            },
         );
     }
-    println!("{flagged} of {} configurations flagged", configs.len());
+    println!(
+        "{flagged} of {} configurations flagged; results differ in {differ}",
+        configs.len()
+    );
 }
