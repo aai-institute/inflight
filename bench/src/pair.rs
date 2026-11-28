@@ -17,7 +17,8 @@ pub type Run = fn(&str, &str, &[u32], &mut Outputs);
 /// call. Both versions are timed writing one set of outputs, kept by `black_box`; after the
 /// samples, one untimed call of each into outputs of its own gives the results, compared bit for
 /// bit as [`Outputs::promised`] says. One line per configuration:
-/// `pair loop=… n=… pool=… budget=… calls=… results=same|differ base_ns=… candidate_ns=…`.
+/// `pair loop=… n=… pool=… budget=… calls=… results=same|differ base_ns=… candidate_ns=…`. With
+/// `count=1`, prints the number of configurations alone.
 ///
 /// # Panics
 /// On an argument not of the form `key=value`, or a number that does not parse.
@@ -46,6 +47,13 @@ pub fn pair(base: Run, candidate: Run) {
         list("budgets", words(&BUDGETS)),
         list("loops", words(&LOOPS)),
     );
+    if args.contains_key("count") {
+        println!(
+            "{}",
+            sizes.len() * pools.len() * budgets.len() * loops.len()
+        );
+        return;
+    }
     let mut out = std::io::stdout().lock();
     let versions = [base, candidate];
     for n in &sizes {
