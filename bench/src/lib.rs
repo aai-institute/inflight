@@ -60,7 +60,7 @@ pub(crate) fn keys(n: usize) -> Vec<u32> {
         .collect()
 }
 
-/// What the loops computed at one size.
+/// What a loop computed.
 #[derive(PartialEq, Eq)]
 pub struct Outputs {
     /// What `for_each_chunk` writes.
@@ -74,14 +74,22 @@ pub struct Outputs {
 }
 
 impl Outputs {
-    /// Outputs for `n` keys, zeroed.
+    /// Outputs for the loop `name` on `n` keys: zeroed, and sized only where that loop writes. The
+    /// buffer is allocated lazily, so its pages are first touched by the loop's own writers.
     #[must_use]
-    pub(crate) fn new(n: usize) -> Self {
+    pub(crate) fn new(name: &str, n: usize) -> Self {
+        let sized = |writer: &str| {
+            if name == writer {
+                vec![0; n]
+            } else {
+                Vec::new()
+            }
+        };
         Self {
-            written: vec![0; n],
+            written: sized("for_each_chunk"),
             sums: Vec::new(),
             total: 0,
-            placed: vec![0; n],
+            placed: sized("places"),
         }
     }
 

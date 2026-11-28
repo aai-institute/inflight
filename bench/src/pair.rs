@@ -14,9 +14,9 @@ pub type Run = fn(&str, &str, &[u32], &mut Outputs);
 /// order flipped every pair, after `warmup` calls of each (at least one): `pair [samples=20]
 /// [warmup=3] [sample_us=1000] [sizes=…] [pools=…] [budgets=…] [loops=…]`. A sample times as
 /// many calls in a row as last `sample_us` by the warmup's fastest call, and reports the time per
-/// call. Both versions are timed writing one set of outputs, kept by `black_box`; after the
-/// samples, one untimed call of each into outputs of its own gives the results, compared bit for
-/// bit as [`Outputs::promised`] says. One line per configuration:
+/// call. Both versions are timed writing one set of outputs per configuration, kept by
+/// `black_box`; after the samples, one untimed call of each into zeroed outputs of its own gives
+/// the results, compared bit for bit as [`Outputs::promised`] says. One line per configuration:
 /// `pair loop=… n=… pool=… budget=… calls=… results=same|differ base_ns=… candidate_ns=…`. With
 /// `count=1`, prints the number of configurations alone.
 ///
@@ -58,7 +58,6 @@ pub fn pair(base: Run, candidate: Run) {
     let versions = [base, candidate];
     for n in &sizes {
         let keys = keys(n.parse().unwrap());
-        let mut out_timed = Outputs::new(keys.len());
         for p in &pools {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(p.parse().unwrap())
@@ -67,16 +66,17 @@ pub fn pair(base: Run, candidate: Run) {
             for b in &budgets {
                 for lp in &loops {
                     let mut ns = [vec![], vec![]];
-                    let mut call = |v: usize| {
-                        versions[v](lp, b, &keys, &mut out_timed);
-                        std::hint::black_box(&mut out_timed);
-                    };
                     let result = |v: usize| {
-                        let mut out = Outputs::new(keys.len());
+                        let mut out = Outputs::new(lp, keys.len());
                         versions[v](lp, b, &keys, &mut out);
                         out.promised(b)
                     };
                     let (calls, same) = pool.install(|| {
+                        let mut timed = Outputs::new(lp, keys.len());
+                        let mut call = |v: usize| {
+                            versions[v](lp, b, &keys, &mut timed);
+                            std::hint::black_box(&mut timed);
+                        };
                         let mut fastest = Duration::MAX;
                         for _ in 0..warmup {
                             for v in 0..2 {
@@ -95,6 +95,8 @@ pub fn pair(base: Run, candidate: Run) {
                                 ns[v].push(t0.elapsed().as_nanos() / calls);
                             }
                         }
+                        // Freed first: the results then hold two buffers of the loop's, not three.
+                        drop(timed);
                         (calls, result(0) == result(1))
                     });
                     let join = |v: &[u128]| {
