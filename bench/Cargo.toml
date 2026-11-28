@@ -1,0 +1,14 @@
+# Times inflight's loops, a base commit's against the working tree's; never published, outside the
+# library's build. See README.md.
+[package]
+name = "inflight-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+rayon = "1.10"
+
+# Its own workspace: the library's build never sees this crate, nor `pair/`, which has its own.
+[workspace]

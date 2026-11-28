@@ -1,0 +1,19 @@
+# Both versions of the library in one binary: `compare` unpacks the base commit into
+# `../target/base` and renames its package, so the two link side by side.
+[package]
+name = "inflight-pair"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+inflight-bench = { path = ".." }
+inflight-base = { path = "../target/base", features = ["rayon"] }
+inflight = { path = "../..", features = ["rayon"] }
+
+# One codegen unit: both versions' loops are optimized alike, wherever they sit.
+[profile.release]
+codegen-units = 1
+
+[workspace]
