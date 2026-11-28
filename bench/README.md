@@ -5,15 +5,17 @@ loop by the loops themselves. Never published; the library's build never sees it
 
 ```sh
 cd bench
-cargo run --release -- base=main            # every configuration, 12 rounds, a minute or more
+cargo run --release -- base=main            # every configuration, a minute or more
 cargo run --release -- base=HEAD~1 loops=fold_tree pools=1 rounds=8
 ```
 
 The grid: `for_each_chunk`, `map_chunks`, `fold_tree` and `places`, on 1M and 16M items (not
 powers of two, so `fold_tree`'s splits are not all even), in pools
 of one thread, a third of the cores and all of them, under the budgets `All` and `Count(3)`.
-`sizes=`, `pools=`, `budgets=` and `loops=` narrow it; `samples=` (20), `warmup=` (3) and
-`sample_us=` (1000) set each configuration's samples.
+`sizes=`, `pools=`, `budgets=` and `loops=` narrow it, a repeated entry run once; `samples=`,
+`warmup=` and `sample_us=` set each configuration's samples, and `rounds=` the rounds. `compare`
+first prints its plan: every argument as it takes effect, the number of configurations, the level
+and the fewest rounds that level allows; `target/compare.log` starts with the same line.
 
 ## How it measures
 
@@ -29,11 +31,11 @@ of one thread, a third of the cores and all of them, under the budgets `All` and
   sign that changed from process to process (#37). Separate rounds count that variation.
 - **The verdict.** Each round compares the versions by the median of its paired samples' ratios;
   the ratio of their fastest samples is reported beside it. Over the rounds, a Hodges–Lehmann
-  estimate of candidate over base and its signed-rank interval. The intervals hold 5% over the
-  whole grid (each at 5% over the number of configurations), so a run on identical source flags
-  anything at all at most one time in twenty; a configuration is flagged `slower` or `faster`
-  when its interval leaves out 1 and the estimate is at least 1% away from it. `compare` refuses
-  fewer rounds than that level needs: 11 for the 48 configurations, 9 for 8.
+  estimate of candidate over base and its signed-rank interval. The intervals hold the plan's
+  `level` over the whole grid (each at `level` over the number of configurations), so a run on
+  identical source flags anything at all at most that often; a configuration is flagged
+  `slower` or `faster` when its interval leaves out 1 and the estimate is at least `effect` away
+  from it. `compare` refuses fewer rounds than that level needs, the plan's `fewest`.
 - **Results.** After a configuration's samples, one untimed call of each version writes into
   zeroed outputs of its own, and the pair compares the two whole results bit for bit; the report
   says whether they were the `same` in every round. `fold_tree` halves each left subtree's total
