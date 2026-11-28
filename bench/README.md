@@ -30,3 +30,8 @@ of one thread, a third of the cores and all of them, under the budgets `All` and
   interval; a configuration is flagged `slower` or `faster` when the interval leaves out 1.
 
 Each round's raw samples go to `target/compare.log`, with the machine's load.
+
+CI lints this crate and checks its dependencies with `cargo deny`, and fails when a `compare` of
+a pull request against itself does not build or run. A short `compare` against the pull
+request's base is a smoke test: neither a flag nor a failed run fails the job, as the base can't
+build when a pull request changes a timed loop's signature.

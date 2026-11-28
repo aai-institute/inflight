@@ -65,6 +65,43 @@ jobs:
       - name: cargo deny
         run: pixi run -e gates deny
 
+  # The bench crate sits outside the library's workspace. A compare of the PR against itself gates,
+  # so the bench must build against the library; the compare against the PR's base is a smoke test,
+  # never a gate, as its base half can't build when a PR changes a timed loop's signature.
+  bench:
+    name: Bench crate (lint, dependency policy, smoke compare)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # compare unpacks the base commit
+      - uses: prefix-dev/setup-pixi@v0.10.0
+        with:
+          environments: gates
+          cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench
+      - name: cargo fmt
+        run: |
+          pixi run -e gates cargo fmt --manifest-path bench/Cargo.toml -- --check
+          pixi run -e gates rustfmt --edition 2021 --check bench/pair/src/main.rs
+      - name: cargo clippy
+        run: pixi run -e gates cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+      - name: cargo deny
+        run: pixi run -e gates cargo deny --manifest-path bench/Cargo.toml check
+      - name: compare against itself
+        run: >
+          pixi run -e gates cargo run --release --manifest-path bench/Cargo.toml --
+          base=HEAD sizes=100000 pools=1 budgets=All rounds=8
+      - name: compare against the base (smoke)
+        continue-on-error: true
+        run: >
+          pixi run -e gates cargo run --release --manifest-path bench/Cargo.toml --
+          base=${{ github.event.pull_request.base.sha || 'HEAD^' }}
+          sizes=100000 pools=1 budgets=All rounds=8
+
   platform:
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
