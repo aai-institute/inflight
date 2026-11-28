@@ -5,8 +5,8 @@ loop by the loops themselves. Never published; the library's build never sees it
 
 ```sh
 cd bench
-cargo run --release -- base=main            # every configuration, 10 rounds, about a minute
-cargo run --release -- base=HEAD~1 rounds=20 loops=fold_tree pools=1
+cargo run --release -- base=main            # every configuration, 12 rounds, a minute or more
+cargo run --release -- base=HEAD~1 loops=fold_tree pools=1 rounds=8
 ```
 
 The grid: `for_each_chunk`, `map_chunks`, `fold_tree` and `places`, on 1M and 16M items (not
@@ -22,13 +22,18 @@ of one thread, a third of the cores and all of them, under the budgets `All` and
   per version in one crate and one codegen unit, so both are optimized alike.
 - **Alternating calls.** Per configuration, the versions take turns on the same pool and data,
   the order flipped every pair, so load from other jobs falls on both alike. A sample repeats a
-  call until it lasts at least `sample_us`, and reports the time per call.
-- **A process per round.** Where a process places each version's code moves its time by up to a
-  few percent at one thread, with a sign that changes from process to process; separate rounds
-  count that variation.
-- **The verdict.** Each round compares the versions by their fastest sample, which load can only
-  slow. Over the rounds, a Hodges–Lehmann estimate of candidate over base and its 99% signed-rank
-  interval; a configuration is flagged `slower` or `faster` when the interval leaves out 1.
+  call as many times as the warmup's fastest call needs to last at least `sample_us`, and reports
+  the time per call.
+- **A process per round.** Where a process places each version's code moves its time: two copies
+  of identical code in one binary differed by up to ±2.5% at one thread (`places`, 16M), with a
+  sign that changed from process to process (#37). Separate rounds count that variation.
+- **The verdict.** Each round compares the versions by the median of its paired samples' ratios;
+  the ratio of their fastest samples is reported beside it. Over the rounds, a Hodges–Lehmann
+  estimate of candidate over base and its signed-rank interval. The intervals hold 5% over the
+  whole grid (each at 5% over the number of configurations), so a run on identical source flags
+  anything at all at most one time in twenty; a configuration is flagged `slower` or `faster`
+  when its interval leaves out 1 and the estimate is at least 1% away from it. `compare` refuses
+  fewer rounds than that level needs: 11 for the 48 configurations, 9 for 8.
 - **Results.** After a configuration's samples, one untimed call of each version writes into
   zeroed outputs of its own, and the pair compares the two whole results bit for bit; the report
   says whether they were the `same` in every round. `fold_tree` halves each left subtree's total
@@ -42,3 +47,10 @@ CI lints this crate and checks its dependencies with `cargo deny`, and fails whe
 a pull request against itself does not build or run. A short `compare` against the pull
 request's base is a smoke test: neither a flag, differing results nor a failed run fails the
 job, as the base can't build when a pull request changes a timed loop's signature.
+
+## What it can see
+
+On a 12-core machine at load 10–20, the full grid at 12 rounds: identical source flagged 0 of 48
+configurations in each of 4 runs. A slowdown of 3–4% planted in every leaf of `fold_tree` (1M
+items, one thread) was flagged there in each of 4 runs under both budgets; at 4 and 12 threads,
+whose intervals are 5–10% wide, in at most 1 of 8 configurations. A run took 73–103 s.

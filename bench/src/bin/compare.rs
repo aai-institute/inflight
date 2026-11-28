@@ -1,12 +1,13 @@
 //! Times the loops of a base commit against the working tree:
-//! `compare [base=HEAD] [rounds=10] [pair arguments…]`, the pair's arguments as `pair` documents.
+//! `compare [base=HEAD] [rounds=12] [pair arguments…]`, the pair's arguments as `pair` documents.
 //!
 //! Both versions are linked into one binary, the `pair` crate, and their calls alternate. Each
 //! round is its own process: a process places each version's code anew, which moves its time by a
 //! few percent at one thread, so the rounds must count that variation. Each round compares the
-//! versions by their fastest sample, which load can only slow; the rounds' ratios give a
-//! Hodges-Lehmann estimate of candidate over base and its signed-rank interval at 99%, and a
-//! configuration is flagged when the interval leaves out 1.
+//! versions by the median of its paired samples' ratios; over the rounds, a Hodges-Lehmann
+//! estimate of candidate over base and its signed-rank interval. A configuration is flagged when
+//! its interval leaves out 1 and the estimate is at least [`EFFECT`] away from it; the intervals
+//! hold [`LEVEL`] over the whole grid, and fewer rounds than that needs are refused.
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -14,18 +15,26 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 const BENCH: &str = env!("CARGO_MANIFEST_DIR");
+/// The chance that a run on identical source flags any configuration at all.
+const LEVEL: f64 = 0.05;
+/// The smallest change of time worth flagging, as a fraction.
+const EFFECT: f64 = 0.01;
 
 /// One configuration over the rounds.
 #[derive(Default)]
 struct Rounds {
-    /// The fastest sample per round, base and candidate.
-    fastest: [Vec<u128>; 2],
+    /// The base's fastest sample per round, in nanoseconds.
+    base: Vec<f64>,
+    /// Per round, the log of candidate over base: the median of the paired samples' ratios.
+    paired: Vec<f64>,
+    /// Per round, the log of candidate over base by their fastest samples.
+    fastest: Vec<f64>,
     /// Rounds whose results differ between base and candidate.
     differ: usize,
 }
 
 fn main() {
-    let (mut rev, mut rounds, mut pass) = ("HEAD".to_owned(), 10, Vec::new());
+    let (mut rev, mut rounds, mut pass) = ("HEAD".to_owned(), 12, Vec::new());
     for a in std::env::args().skip(1) {
         match a.split_once('=') {
             Some(("base", v)) => v.clone_into(&mut rev),
@@ -33,7 +42,6 @@ fn main() {
             _ => pass.push(a),
         }
     }
-    assert!(rounds >= 8, "{rounds} rounds give no 99% interval; 8 do");
     let (bench, started) = (Path::new(BENCH), Instant::now());
     let target = bench.join("target");
     let sha = git(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")]);
@@ -47,11 +55,30 @@ fn main() {
         .unwrap();
     assert!(ok.success(), "building the pair");
     eprintln!("base {rev} = {sha}, load {}", load());
+    let pair = target.join("release/inflight-pair");
+    let count = Command::new(&pair)
+        .args(&pass)
+        .arg("count=1")
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(count.status.success(), "the pair's arguments");
+    let configs: usize = String::from_utf8(count.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alpha = LEVEL / configs as f64;
+    let fewest = (1..).find(|&n| rank(n, alpha) > 0).unwrap();
+    assert!(
+        rounds >= fewest,
+        "{rounds} rounds give no interval at {LEVEL} over {configs} configurations; {fewest} do"
+    );
     let mut log = std::fs::File::create(target.join("compare.log")).unwrap();
-    let (mut configs, run) = (BTreeMap::<String, Rounds>::new(), Instant::now());
+    let (mut seen, run) = (BTreeMap::<String, Rounds>::new(), Instant::now());
     for r in 1..=rounds {
         let load = load();
-        let out = Command::new(target.join("release/inflight-pair"))
+        let out = Command::new(&pair)
             .args(&pass)
             .stderr(Stdio::inherit())
             .output()
@@ -62,23 +89,31 @@ fn main() {
         log.write_all(text.as_bytes()).unwrap();
         for line in text.lines() {
             // The fields as `pair` writes them, every one expected.
-            let (mut key, mut ns, mut differ) = (Vec::new(), [None, None], None);
+            let (mut key, mut ns, mut differ) = (Vec::new(), [vec![], vec![]], None);
             for field in line.strip_prefix("pair ").expect("a pair line").split(' ') {
                 match field.split_once('=').expect("fields as key=value") {
                     ("loop" | "n" | "pool" | "budget", _) => key.push(field),
                     ("calls", _) => {}
                     ("results", "same") => differ = Some(false),
                     ("results", "differ") => differ = Some(true),
-                    ("base_ns", v) => ns[0] = Some(min(v)),
-                    ("candidate_ns", v) => ns[1] = Some(min(v)),
+                    ("base_ns", v) => ns[0] = numbers(v),
+                    ("candidate_ns", v) => ns[1] = numbers(v),
                     (k, _) => panic!("no field {k} in a pair line"),
                 }
             }
             assert_eq!(key.len(), 4, "a configuration of loop, n, pool and budget");
-            let config = configs.entry(key.join(" ")).or_default();
-            for (fastest, ns) in config.fastest.iter_mut().zip(ns) {
-                fastest.push(ns.expect("both versions' samples"));
-            }
+            let [a, b] = ns;
+            assert!(
+                !a.is_empty() && a.len() == b.len(),
+                "both versions' samples, paired"
+            );
+            let config = seen.entry(key.join(" ")).or_default();
+            let fastest = |x: &[f64]| x.iter().copied().fold(f64::INFINITY, f64::min);
+            config.base.push(fastest(&a));
+            config.fastest.push((fastest(&b) / fastest(&a)).ln());
+            config.paired.push(median(
+                a.iter().zip(&b).map(|(a, b)| (b / a).ln()).collect(),
+            ));
             config.differ += usize::from(differ.expect("the results compared"));
         }
         let elapsed = run.elapsed().as_secs_f64();
@@ -87,17 +122,13 @@ fn main() {
             elapsed / r as f64 * (rounds - r) as f64
         );
     }
-    report(&configs);
+    report(&seen, alpha);
     eprintln!("{:.0} s in all", started.elapsed().as_secs_f64());
 }
 
-/// The fastest of a comma-separated list of samples.
-fn min(samples: &str) -> u128 {
-    samples
-        .split(',')
-        .map(|x| x.parse().unwrap())
-        .min()
-        .unwrap()
+/// A comma-separated list of samples.
+fn numbers(samples: &str) -> Vec<f64> {
+    samples.split(',').map(|x| x.parse().unwrap()).collect()
 }
 
 /// The library at commit `sha` in `tree`, its package renamed `inflight-base` so the pair links
@@ -160,18 +191,9 @@ fn median(mut xs: Vec<f64>) -> f64 {
     (xs[(n - 1) / 2] + xs[n / 2]) / 2.0
 }
 
-/// The Hodges-Lehmann estimate of the median of `d` and its signed-rank interval at 99%, from the
-/// Walsh averages.
-///
-/// # Panics
-/// If `d` is too short for a 99% interval: fewer than 8 rounds.
-fn hodges_lehmann(d: &[f64]) -> (f64, f64, f64) {
-    let n = d.len();
-    let mut w: Vec<f64> = (0..n)
-        .flat_map(|i| (i..n).map(move |j| (i, j)))
-        .map(|(i, j)| (d[i] + d[j]) / 2.0)
-        .collect();
-    w.sort_by(f64::total_cmp);
+/// The signed-rank interval's rank over `n` rounds at two-sided level `alpha`: the largest `k`
+/// with P(T < k) <= alpha / 2, 0 when no interval is that sure.
+fn rank(n: usize, alpha: f64) -> usize {
     // ways[t]: subsets of 1..=n with rank sum t, the signed-rank statistic's null distribution.
     let top = n * (n + 1) / 2;
     let mut ways = vec![0f64; top + 1];
@@ -182,56 +204,56 @@ fn hodges_lehmann(d: &[f64]) -> (f64, f64, f64) {
         }
     }
     let all = 2f64.powi(n as i32);
-    // The largest k with P(T < k) <= 0.005: the interval is the k-th Walsh average from each end.
     let (mut k, mut below) = (0, 0.0);
-    while k <= top && (below + ways[k]) / all <= 0.005 {
+    while k <= top && (below + ways[k]) / all <= alpha / 2.0 {
         below += ways[k];
         k += 1;
     }
-    assert!(k > 0, "{n} rounds give no 99% interval; 8 do");
-    (median(w.clone()), w[k - 1], w[w.len() - k])
+    k
 }
 
-fn report(configs: &BTreeMap<String, Rounds>) {
+/// The Hodges-Lehmann estimate of the median of `d`, and the interval between its `k`-th Walsh
+/// averages from each end.
+fn hodges_lehmann(d: &[f64], k: usize) -> (f64, f64, f64) {
+    let n = d.len();
+    let mut w: Vec<f64> = (0..n)
+        .flat_map(|i| (i..n).map(move |j| (i, j)))
+        .map(|(i, j)| (d[i] + d[j]) / 2.0)
+        .collect();
+    w.sort_by(f64::total_cmp);
+    let m = w.len();
+    ((w[(m - 1) / 2] + w[m / 2]) / 2.0, w[k - 1], w[m - k])
+}
+
+fn report(seen: &BTreeMap<String, Rounds>, alpha: f64) {
     println!(
-        "{:52} {:>11} {:>7} {:>17} {:>6} results",
-        "configuration", "base_min_us", "B/A", "99% interval", "flag"
+        "{:52} {:>9} {:>7} {:>17} {:>7} {:>6} results",
+        "configuration", "base_us", "B/A", "interval", "fastest", "flag"
     );
     let (mut flagged, mut differ) = (0, 0);
-    for (
-        key,
-        Rounds {
-            fastest: [a, b],
-            differ: rounds_differ,
-        },
-    ) in configs
-    {
-        let d: Vec<f64> = (a.iter().zip(b))
-            .map(|(&a, &b)| (b as f64 / a as f64).ln())
-            .collect();
-        let (est, lo, hi) = hodges_lehmann(&d);
-        let base = median(a.iter().map(|&a| a as f64).collect());
+    for (key, c) in seen {
+        let k = rank(c.paired.len(), alpha);
+        let (est, lo, hi) = hodges_lehmann(&c.paired, k);
+        let big = est.abs() >= EFFECT.ln_1p();
         let flag = match (lo > 0.0, hi < 0.0) {
-            (true, _) => "slower",
-            (_, true) => "faster",
+            (true, _) if big => "slower",
+            (_, true) if big => "faster",
             _ => "",
         };
         flagged += usize::from(!flag.is_empty());
-        differ += usize::from(*rounds_differ > 0);
+        differ += usize::from(c.differ > 0);
         println!(
-            "{key:52} {:>11.1} {:>7.3} {:>17} {flag:>6} {}",
-            base / 1e3,
+            "{key:52} {:>9.1} {:>7.3} {:>17} {:>7.3} {flag:>6} {}",
+            median(c.base.clone()) / 1e3,
             est.exp(),
             format!("[{:.3}..{:.3}]", lo.exp(), hi.exp()),
-            if *rounds_differ == 0 {
-                "same"
-            } else {
-                "differ"
-            },
+            hodges_lehmann(&c.fastest, k).0.exp(),
+            if c.differ == 0 { "same" } else { "differ" },
         );
     }
     println!(
-        "{flagged} of {} configurations flagged; results differ in {differ}",
-        configs.len()
+        "{flagged} of {} configurations flagged, at {LEVEL} over all and effects of at least \
+         {EFFECT} (each interval at {alpha:.5}); results differ in {differ}",
+        seen.len()
     );
 }
