@@ -14,8 +14,10 @@ pub type Run = fn(&str, &str, &[u32], &mut Outputs);
 /// order flipped every pair, after `warmup` calls of each (at least one): `pair [samples=20]
 /// [warmup=3] [sample_us=1000] [sizes=…] [pools=…] [budgets=…] [loops=…]`. A sample times as
 /// many calls in a row as last `sample_us` by the warmup's fastest call, and reports the time per
-/// call. Both versions are timed writing one set of outputs, kept by `black_box`. One line per
-/// configuration: `pair loop=… n=… pool=… budget=… calls=… base_ns=… candidate_ns=…`.
+/// call. Both versions are timed writing one set of outputs, kept by `black_box`; after the
+/// samples, one untimed call of each into outputs of its own gives the results, compared bit for
+/// bit as [`Outputs::promised`] says. One line per configuration:
+/// `pair loop=… n=… pool=… budget=… calls=… results=same|differ base_ns=… candidate_ns=…`.
 ///
 /// # Panics
 /// On an argument not of the form `key=value`, or a number that does not parse.
@@ -61,7 +63,12 @@ pub fn pair(base: Run, candidate: Run) {
                         versions[v](lp, b, &keys, &mut out_timed);
                         std::hint::black_box(&mut out_timed);
                     };
-                    let calls = pool.install(|| {
+                    let result = |v: usize| {
+                        let mut out = Outputs::new(keys.len());
+                        versions[v](lp, b, &keys, &mut out);
+                        out.promised(b)
+                    };
+                    let (calls, same) = pool.install(|| {
                         let mut fastest = Duration::MAX;
                         for _ in 0..warmup {
                             for v in 0..2 {
@@ -80,7 +87,7 @@ pub fn pair(base: Run, candidate: Run) {
                                 ns[v].push(t0.elapsed().as_nanos() / calls);
                             }
                         }
-                        calls
+                        (calls, result(0) == result(1))
                     });
                     let join = |v: &[u128]| {
                         let s: Vec<String> = v.iter().map(u128::to_string).collect();
@@ -89,7 +96,8 @@ pub fn pair(base: Run, candidate: Run) {
                     writeln!(
                         out,
                         "pair loop={lp} n={n} pool={p} budget={b} calls={calls} \
-                         base_ns={} candidate_ns={}",
+                         results={} base_ns={} candidate_ns={}",
+                        if same { "same" } else { "differ" },
                         join(&ns[0]),
                         join(&ns[1])
                     )
