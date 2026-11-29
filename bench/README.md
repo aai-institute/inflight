@@ -34,7 +34,8 @@ starts: every argument as it takes effect, the configurations, the level and the
   `level` over the whole grid (each at `level` over the number of configurations), so a run on
   identical source flags anything at all at most that often; a configuration is flagged
   `slower` or `faster` when its interval leaves out 1 and the estimate is at least `effect` away
-  from it. `compare` refuses fewer rounds than that level needs, the plan's `fewest`.
+  from it. `compare` refuses fewer rounds than that level needs, the plan's `fewest`, unless
+  it is one: `rounds=1` is a smoke run, each configuration's times and results and no verdict.
 - **Results.** After a configuration's samples, one untimed call of each version writes into
   zeroed outputs of its own, and the pair compares the two whole results bit for bit; the report
   says whether they were the `same` in every round. `fold_tree` halves each left subtree's total
@@ -44,10 +45,10 @@ starts: every argument as it takes effect, the configurations, the level and the
 
 Each round's raw samples go to `target/compare.log`, with the machine's load.
 
-CI lints this crate and checks its dependencies with `cargo deny`, and fails when a `compare` of
-a pull request against itself does not build or run. A short `compare` against the pull
-request's base is a smoke test: neither a flag, differing results nor a failed run fails the
-job, as the base can't build when a pull request changes a timed loop's signature.
+CI lints and tests this crate, checks its dependencies with `cargo deny`, and fails when a smoke
+run of a pull request against itself does not build or run: every loop, pool shape and budget on
+100 000 items. The same smoke run against the pull request's base never fails the job, as the
+base can't build when a pull request changes a timed loop's signature.
 
 ## What it can see
 

@@ -1,6 +1,7 @@
 //! Times the loops of a base commit against the working tree:
 //! `compare [base=HEAD] [rounds=…] [pair arguments…]`, the pair's arguments as `pair` documents;
-//! it first prints its plan.
+//! it first prints its plan. `rounds=1` is a smoke run: each configuration's times and results
+//! from one round, and no verdict.
 //!
 //! Both versions are linked into one binary, the `pair` crate, and their calls alternate. Each
 //! round is its own process: a process places each version's code anew, which moves its time by a
@@ -8,7 +9,8 @@
 //! versions by the median of its paired samples' ratios; over the rounds, a Hodges-Lehmann
 //! estimate of candidate over base and its signed-rank interval. A configuration is flagged when
 //! its interval leaves out 1 and the estimate is at least [`EFFECT`] away from it; the intervals
-//! hold [`LEVEL`] over the whole grid, and fewer rounds than that needs are refused.
+//! hold [`LEVEL`] over the whole grid, and more than one round but fewer than that needs are
+//! refused.
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -73,12 +75,16 @@ fn main() {
         .and_then(|n| n.parse().ok())
         .expect("the pair's plan, with configs");
     let alpha = LEVEL / configs as f64;
-    let fewest = (1..).find(|&n| rank(n, alpha) > 0).unwrap();
-    let plan =
-        format!("base={sha} {plan} rounds={rounds} level={LEVEL} effect={EFFECT} fewest={fewest}");
+    let fewest = fewest(alpha);
+    let smoke = rounds == 1;
+    let plan = if smoke {
+        format!("base={sha} {plan} rounds=1, a smoke run: no verdict")
+    } else {
+        format!("base={sha} {plan} rounds={rounds} level={LEVEL} effect={EFFECT} fewest={fewest}")
+    };
     eprintln!("{plan}");
     assert!(
-        rounds >= fewest,
+        smoke || rounds >= fewest,
         "{rounds} rounds give no interval at {LEVEL} over {configs} configurations; {fewest} do"
     );
     let mut log = std::fs::File::create(target.join("compare.log")).unwrap();
@@ -116,7 +122,11 @@ fn main() {
         );
     }
     assert_eq!(seen.len(), configs, "the configurations the plan counted");
-    report(&seen, alpha);
+    if smoke {
+        smoke_report(&seen);
+    } else {
+        report(&seen, alpha);
+    }
     eprintln!("{:.0} s in all", started.elapsed().as_secs_f64());
 }
 
@@ -178,6 +188,11 @@ fn median(mut xs: Vec<f64>) -> f64 {
     xs.sort_by(f64::total_cmp);
     let n = xs.len();
     (xs[(n - 1) / 2] + xs[n / 2]) / 2.0
+}
+
+/// The fewest rounds that give a signed-rank interval at two-sided level `alpha`.
+fn fewest(alpha: f64) -> usize {
+    (1..).find(|&n| rank(n, alpha) > 0).unwrap()
 }
 
 /// The signed-rank interval's rank over `n` rounds at two-sided level `alpha`: the largest `k`
@@ -246,4 +261,35 @@ fn report(seen: &BTreeMap<Config, Rounds>, alpha: f64) {
          {EFFECT} (each interval at {alpha:.5}); results differ in {differ}",
         seen.len()
     );
+}
+
+/// One round's times and results, with no interval and no flag.
+fn smoke_report(seen: &BTreeMap<Config, Rounds>) {
+    println!(
+        "{:52} {:>9} {:>7} results",
+        "configuration", "base_us", "B/A"
+    );
+    for (key, c) in seen {
+        println!(
+            "{:52} {:>9.1} {:>7.3} {}",
+            key.to_string(),
+            c.base[0] / 1e3,
+            c.paired[0].exp(),
+            if c.differ == 0 { "same" } else { "differ" },
+        );
+    }
+    let differ = seen.values().filter(|c| c.differ > 0).count();
+    println!("one round, no verdict; results differ in {differ}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fewest_rounds_grow_with_the_configurations() {
+        // The whole grid on 12 cores is 48 configurations; one loop in one pool, 4.
+        assert_eq!(fewest(LEVEL / 48.0), 11);
+        assert_eq!(fewest(LEVEL / 4.0), 8);
+    }
 }

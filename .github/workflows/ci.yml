@@ -67,14 +67,15 @@ jobs:
 
   # The bench crate sits outside the library's workspace. A compare of the PR against itself gates,
   # so the bench must build against the library; the compare against the PR's base is a smoke test,
-  # never a gate, as its base half can't build when a PR changes a timed loop's signature.
+  # never a gate, as its base half can't build when a PR changes a timed loop's signature. Both are
+  # smoke runs, one round and no verdict, of every loop, pool shape and budget on small inputs.
   bench:
     name: Bench crate (lint, dependency policy, smoke compare)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # compare unpacks the base commit
+          fetch-depth: 2 # compare unpacks HEAD^: the base branch of a PR's merge commit, or main's last
       - uses: prefix-dev/setup-pixi@v0.10.0
         with:
           environments: gates
@@ -96,13 +97,12 @@ jobs:
       - name: compare against itself
         run: >
           pixi run -e gates cargo run --release --manifest-path bench/Cargo.toml --
-          base=HEAD sizes=100000 pools=1 budgets=All rounds=8
+          base=HEAD sizes=100000 rounds=1
       - name: compare against the base (smoke)
         continue-on-error: true
         run: >
           pixi run -e gates cargo run --release --manifest-path bench/Cargo.toml --
-          base=${{ github.event.pull_request.base.sha || 'HEAD^' }}
-          sizes=100000 pools=1 budgets=All rounds=8
+          base=HEAD^ sizes=100000 rounds=1
 
   platform:
     name: Tests (${{ matrix.os }})
