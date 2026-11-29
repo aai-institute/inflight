@@ -1,7 +1,6 @@
 //! Times the loops of a base commit against the working tree:
-//! `compare [base=HEAD] [rounds=…] [pair arguments…]`, the pair's arguments as `pair` documents,
-//! [`ROUNDS`] rounds unless `rounds=` says. It first prints the plan: the pair's arguments as they
-//! take effect, the rounds, the level and the fewest rounds that level allows.
+//! `compare [base=HEAD] [rounds=…] [pair arguments…]`, the pair's arguments as `pair` documents;
+//! it first prints its plan.
 //!
 //! Both versions are linked into one binary, the `pair` crate, and their calls alternate. Each
 //! round is its own process: a process places each version's code anew, which moves its time by a
@@ -23,8 +22,6 @@ const BENCH: &str = env!("CARGO_MANIFEST_DIR");
 const LEVEL: f64 = 0.05;
 /// The smallest change of time worth flagging, as a fraction.
 const EFFECT: f64 = 0.01;
-/// Rounds, when `rounds=` doesn't say.
-const ROUNDS: usize = 12;
 
 /// One configuration over the rounds.
 #[derive(Default)]
@@ -40,7 +37,7 @@ struct Rounds {
 }
 
 fn main() {
-    let (mut rev, mut rounds, mut pass) = ("HEAD".to_owned(), ROUNDS, Vec::new());
+    let (mut rev, mut rounds, mut pass) = ("HEAD".to_owned(), 12, Vec::new());
     for a in std::env::args().skip(1) {
         match a.split_once('=') {
             Some(("base", v)) => v.clone_into(&mut rev),

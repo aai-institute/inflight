@@ -91,6 +91,8 @@ jobs:
         run: pixi run -e gates cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
       - name: cargo deny
         run: pixi run -e gates cargo deny --manifest-path bench/Cargo.toml check
+      - name: cargo test
+        run: pixi run -e gates cargo test --manifest-path bench/Cargo.toml
       - name: compare against itself
         run: >
           pixi run -e gates cargo run --release --manifest-path bench/Cargo.toml --

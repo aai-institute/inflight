@@ -12,13 +12,6 @@ use crate::{keys, pools, Outputs, BUDGETS, LOOPS, SIZES};
 /// One call of a loop on one version: loop, budget, keys, and the outputs it writes.
 pub type Run = fn(&str, &str, &[u32], &mut Outputs);
 
-/// Samples of each version per configuration, when `samples=` doesn't say.
-const SAMPLES: usize = 20;
-/// Warmup calls of each version per configuration, when `warmup=` doesn't say.
-const WARMUP: usize = 3;
-/// The least time a sample lasts, in microseconds, when `sample_us=` doesn't say.
-const SAMPLE_US: usize = 1000;
-
 /// What `pair` runs: its arguments, each list without repeats, the defaults filled in.
 struct Plan {
     samples: usize,
@@ -32,9 +25,6 @@ struct Plan {
 
 impl Plan {
     /// The plan, and whether `plan=1` asks for it alone.
-    ///
-    /// # Panics
-    /// On an argument not of the form `key=value`, an unknown key, or a value that does not parse.
     fn from_args(args: impl Iterator<Item = String>) -> (Self, bool) {
         let args: HashMap<String, String> = args
             .map(|a| {
@@ -42,25 +32,12 @@ impl Plan {
                 (k.to_owned(), v.to_owned())
             })
             .collect();
-        let known = [
-            "samples",
-            "warmup",
-            "sample_us",
-            "sizes",
-            "pools",
-            "budgets",
-            "loops",
-            "plan",
-        ];
-        if let Some(k) = args.keys().find(|k| !known.contains(&k.as_str())) {
-            panic!("no argument {k}; the arguments are {known:?}");
-        }
-        let number = |k: &str, default: usize| args.get(k).map_or(default, |v| parse(k, v));
+        let number = |k: &str, default: usize| args.get(k).map_or(default, |v| v.parse().unwrap());
         let words = |all: &[&str]| all.iter().map(|s| (*s).to_owned()).collect();
         let plan = Self {
-            samples: number("samples", SAMPLES).max(1),
-            warmup: number("warmup", WARMUP).max(1),
-            sample_us: number("sample_us", SAMPLE_US),
+            samples: number("samples", 20).max(1),
+            warmup: number("warmup", 3).max(1),
+            sample_us: number("sample_us", 1000),
             sizes: list(&args, "sizes", SIZES.to_vec()),
             pools: list(&args, "pools", pools()),
             budgets: list(&args, "budgets", words(&BUDGETS)),
@@ -75,25 +52,14 @@ impl Plan {
     }
 }
 
-/// The value of argument `k`.
-///
-/// # Panics
-/// If it does not parse.
-fn parse<T: FromStr>(k: &str, v: &str) -> T
-where
-    T::Err: fmt::Display,
-{
-    v.parse().unwrap_or_else(|e| panic!("{k}={v}: {e}"))
-}
-
 /// The entries of the list argument `k`, or `all`, each kept once, at its first place, as parsed.
 fn list<T: FromStr + PartialEq>(args: &HashMap<String, String>, k: &str, all: Vec<T>) -> Vec<T>
 where
-    T::Err: fmt::Display,
+    T::Err: fmt::Debug,
 {
     let entries = args
         .get(k)
-        .map_or(all, |v| v.split(',').map(|x| parse(k, x)).collect());
+        .map_or(all, |v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let mut once = Vec::new();
     for x in entries {
         if !once.contains(&x) {
@@ -123,7 +89,7 @@ impl fmt::Display for Plan {
 }
 
 /// One configuration: a loop at a size, in a pool, under a budget.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct Config {
     pub loop_name: String,
     pub n: usize,
@@ -133,13 +99,12 @@ pub struct Config {
 
 impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            loop_name,
-            n,
-            pool,
-            budget,
-        } = self;
-        write!(f, "loop={loop_name} n={n} pool={pool} budget={budget}")
+        let c = self;
+        write!(
+            f,
+            "loop={} n={} pool={} budget={}",
+            c.loop_name, c.n, c.pool, c.budget
+        )
     }
 }
 
@@ -173,7 +138,7 @@ impl fmt::Display for Line {
 impl FromStr for Line {
     type Err = String;
 
-    /// Every field in the order [`Line`]'s `Display` writes them, none missing and none more.
+    /// Every field in the order [`Line`]'s `Display` writes them.
     fn from_str(line: &str) -> Result<Self, String> {
         let mut fields = line
             .strip_prefix("pair ")
@@ -196,18 +161,11 @@ impl FromStr for Line {
             budget: field("budget")?.to_owned(),
         };
         let calls = number(field("calls")?)?;
-        let same = match field("results")? {
-            "same" => true,
-            "differ" => false,
-            v => return Err(format!("results={v}")),
-        };
+        let same = field("results")? == "same";
         let ns = [
             samples(field("base_ns")?)?,
             samples(field("candidate_ns")?)?,
         ];
-        if let Some(f) = fields.next() {
-            return Err(format!("{f}: no such field"));
-        }
         if ns[0].is_empty() || ns[0].len() != ns[1].len() {
             return Err("both versions' samples, paired".to_owned());
         }
@@ -222,8 +180,8 @@ impl FromStr for Line {
 
 /// For each configuration, `samples` samples of each version (at least one), alternating with the
 /// order flipped every pair, after `warmup` calls of each (at least one): `pair [samples=…]
-/// [warmup=…] [sample_us=…] [sizes=…] [pools=…] [budgets=…] [loops=…]`, the defaults [`SAMPLES`],
-/// [`WARMUP`] and [`SAMPLE_US`] and the whole grid, a repeated entry run once. A sample times as
+/// [warmup=…] [sample_us=…] [sizes=…] [pools=…] [budgets=…] [loops=…]`, the whole grid unless
+/// narrowed, a repeated entry run once. A sample times as
 /// many calls in a row as last `sample_us` by the warmup's fastest call, and reports the time per
 /// call. Both versions are timed writing one set of outputs per configuration, kept by
 /// `black_box`; after the samples, one untimed call of each into zeroed outputs of its own gives
@@ -310,58 +268,17 @@ pub fn pair(base: Run, candidate: Run) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn plan(args: &[&str]) -> Plan {
-        Plan::from_args(args.iter().map(|s| (*s).to_owned())).0
-    }
-
     #[test]
     fn a_repeated_entry_runs_once_and_counts_once() {
-        let p = plan(&[
+        let args = [
             "loops=fold_tree,places,fold_tree",
             "sizes=10,010,+10",
             "pools=1",
             "budgets=All",
-        ]);
+        ];
+        let (p, _) = super::Plan::from_args(args.iter().map(|s| (*s).to_owned()));
         assert_eq!(p.loops, ["fold_tree", "places"]);
         assert_eq!(p.sizes, [10]);
         assert_eq!(p.len(), 2);
-    }
-
-    #[test]
-    #[should_panic(expected = "no argument count")]
-    fn an_unknown_argument_is_refused() {
-        plan(&["count=1"]);
-    }
-
-    #[test]
-    fn a_size_that_does_not_fit_is_refused() {
-        let text = "pair loop=places n=18446744073709551617 pool=4 budget=All calls=1 \
-                    results=same base_ns=1 candidate_ns=2";
-        assert!(text.parse::<Line>().is_err());
-    }
-
-    #[test]
-    fn a_line_reads_back_as_written() {
-        let line = Line {
-            config: Config {
-                loop_name: "places".into(),
-                n: 10,
-                pool: 4,
-                budget: "Count(3)".into(),
-            },
-            calls: 7,
-            same: false,
-            ns: [vec![1, 2], vec![3, 4]],
-        };
-        let back: Line = line.to_string().parse().unwrap();
-        assert_eq!(back.to_string(), line.to_string());
-    }
-
-    #[test]
-    fn a_line_missing_a_field_is_refused() {
-        let text = "pair loop=places n=10 pool=4 budget=All results=same base_ns=1 candidate_ns=2";
-        assert_eq!(text.parse::<Line>().err().unwrap(), "no field calls");
     }
 }

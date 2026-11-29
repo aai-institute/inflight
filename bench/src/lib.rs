@@ -18,8 +18,7 @@ pub const BLOCK_LEN: usize = 1 << 14;
 /// Buckets `places` sorts its keys into.
 pub const N_BUCKETS: usize = 1 << 10;
 
-/// The pool sizes timed: one thread, a third of the machine's cores (at least two), and all;
-/// fewer on a small machine, as the plan runs a repeated entry once.
+/// The pool sizes timed: one thread, a third of the machine's cores (at least two), and all.
 #[must_use]
 pub(crate) fn pools() -> Vec<usize> {
     let all = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -112,8 +111,7 @@ macro_rules! loops {
         use ::$krate::parallel::{Blocks, Threads};
         use $crate::{Outputs, BLOCK_LEN, GRAIN, N_BUCKETS};
 
-        /// The sum of a chunk of keys, the work of `map_chunks`'s and `fold_tree`'s leaves; in
-        /// the macro, so each version has its own copy.
+        /// The sum of a chunk of keys, the work of `map_chunks`'s and `fold_tree`'s leaves.
         fn leaf_sum(c: &[u32]) -> u64 {
             c.iter().map(|&k| u64::from(k)).sum()
         }

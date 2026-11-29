@@ -12,10 +12,9 @@ cargo run --release -- base=HEAD~1 loops=fold_tree pools=1 rounds=8
 The grid: `for_each_chunk`, `map_chunks`, `fold_tree` and `places`, on 1M and 16M items (not
 powers of two, so `fold_tree`'s splits are not all even), in pools
 of one thread, a third of the cores and all of them, under the budgets `All` and `Count(3)`.
-`sizes=`, `pools=`, `budgets=` and `loops=` narrow it, a repeated entry run once; `samples=`,
-`warmup=` and `sample_us=` set each configuration's samples, and `rounds=` the rounds. `compare`
-first prints its plan: every argument as it takes effect, the number of configurations, the level
-and the fewest rounds that level allows; `target/compare.log` starts with the same line.
+`sizes=`, `pools=`, `budgets=` and `loops=` narrow it; `samples=`, `warmup=`, `sample_us=` and
+`rounds=` set the samples and rounds. `compare` first prints its plan, as `target/compare.log`
+starts: every argument as it takes effect, the configurations, the level and the fewest rounds.
 
 ## How it measures
 
