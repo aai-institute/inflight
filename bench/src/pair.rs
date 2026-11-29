@@ -24,7 +24,7 @@ struct Plan {
 }
 
 impl Plan {
-    /// The plan, and whether `plan=1` asks for it alone.
+    /// The plan, and whether `plan=` asks for it alone.
     fn from_args(args: impl Iterator<Item = String>) -> (Self, bool) {
         let args: HashMap<String, String> = args
             .map(|a| {
@@ -32,18 +32,18 @@ impl Plan {
                 (k.to_owned(), v.to_owned())
             })
             .collect();
-        let number = |k: &str, default: usize| args.get(k).map_or(default, |v| v.parse().unwrap());
+        let arg = |k: &str, default: usize| args.get(k).map_or(default, |v| v.parse().unwrap());
         let words = |all: &[&str]| all.iter().map(|s| (*s).to_owned()).collect();
         let plan = Self {
-            samples: number("samples", 20).max(1),
-            warmup: number("warmup", 3).max(1),
-            sample_us: number("sample_us", 1000),
+            samples: arg("samples", 20).max(1),
+            warmup: arg("warmup", 3).max(1),
+            sample_us: arg("sample_us", 1000),
             sizes: list(&args, "sizes", SIZES.to_vec()),
             pools: list(&args, "pools", pools()),
             budgets: list(&args, "budgets", words(&BUDGETS)),
             loops: list(&args, "loops", words(&LOOPS)),
         };
-        (plan, number("plan", 0) == 1)
+        (plan, args.contains_key("plan"))
     }
 
     /// The configurations it runs.
@@ -72,7 +72,7 @@ where
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let join = |xs: &[String]| xs.join(",");
-        let numbers = |xs: &[usize]| join(&xs.iter().map(usize::to_string).collect::<Vec<_>>());
+        let joined = |xs: &[usize]| join(&xs.iter().map(usize::to_string).collect::<Vec<_>>());
         write!(
             f,
             "configs={} samples={} warmup={} sample_us={} sizes={} pools={} budgets={} loops={}",
@@ -80,8 +80,8 @@ impl fmt::Display for Plan {
             self.samples,
             self.warmup,
             self.sample_us,
-            numbers(&self.sizes),
-            numbers(&self.pools),
+            joined(&self.sizes),
+            joined(&self.pools),
             join(&self.budgets),
             join(&self.loops)
         )
@@ -150,18 +150,22 @@ impl FromStr for Line {
                 .and_then(|f| f.strip_prefix(k)?.strip_prefix('='));
             v.ok_or(format!("no field {k}"))
         };
-        fn number<T: FromStr<Err = std::num::ParseIntError>>(v: &str) -> Result<T, String> {
+        fn int<T: FromStr<Err = std::num::ParseIntError>>(v: &str) -> Result<T, String> {
             v.parse().map_err(|e| format!("{v}: {e}"))
         }
-        let samples = |v: &str| v.split(',').map(number).collect::<Result<Vec<u128>, _>>();
+        let samples = |v: &str| v.split(',').map(int).collect::<Result<Vec<u128>, _>>();
         let config = Config {
             loop_name: field("loop")?.to_owned(),
-            n: number(field("n")?)?,
-            pool: number(field("pool")?)?,
+            n: int(field("n")?)?,
+            pool: int(field("pool")?)?,
             budget: field("budget")?.to_owned(),
         };
-        let calls = number(field("calls")?)?;
-        let same = field("results")? == "same";
+        let calls = int(field("calls")?)?;
+        let same = match field("results")? {
+            "same" => true,
+            "differ" => false,
+            v => return Err(format!("results={v}")),
+        };
         let ns = [
             samples(field("base_ns")?)?,
             samples(field("candidate_ns")?)?,
@@ -186,7 +190,7 @@ impl FromStr for Line {
 /// call. Both versions are timed writing one set of outputs per configuration, kept by
 /// `black_box`; after the samples, one untimed call of each into zeroed outputs of its own gives
 /// the results, compared bit for bit as [`Outputs::promised`] says. One [`Line`] per
-/// configuration. With `plan=1`, prints the plan alone: the number of configurations and every
+/// configuration. With `plan=…`, prints the plan alone: the number of configurations and every
 /// argument as it takes effect.
 ///
 /// # Panics

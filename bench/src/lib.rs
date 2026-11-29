@@ -18,7 +18,8 @@ pub const BLOCK_LEN: usize = 1 << 14;
 /// Buckets `places` sorts its keys into.
 pub const N_BUCKETS: usize = 1 << 10;
 
-/// The pool sizes timed: one thread, a third of the machine's cores (at least two), and all.
+/// The pool sizes timed: one thread, a third of the machine's cores (at least two), and all;
+/// repeats on a small machine, which the plan runs once.
 #[must_use]
 pub(crate) fn pools() -> Vec<usize> {
     let all = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);

@@ -74,7 +74,8 @@ fn main() {
         .expect("the pair's plan, with configs");
     let alpha = LEVEL / configs as f64;
     let fewest = (1..).find(|&n| rank(n, alpha) > 0).unwrap();
-    let plan = format!("{plan} rounds={rounds} level={LEVEL} effect={EFFECT} fewest={fewest}");
+    let plan =
+        format!("base={sha} {plan} rounds={rounds} level={LEVEL} effect={EFFECT} fewest={fewest}");
     eprintln!("{plan}");
     assert!(
         rounds >= fewest,
@@ -114,6 +115,7 @@ fn main() {
             elapsed / r as f64 * (rounds - r) as f64
         );
     }
+    assert_eq!(seen.len(), configs, "the configurations the plan counted");
     report(&seen, alpha);
     eprintln!("{:.0} s in all", started.elapsed().as_secs_f64());
 }
