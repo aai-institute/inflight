@@ -42,9 +42,16 @@ fn last_threads(cores: usize) -> usize {
 /// threads finish.
 ///
 /// A pass samples finishing orders; it does not cover them. A loop whose result is its finishing order alone
-/// (each item pushing its index under a lock) passed in 270 of 300 trials at 16 items and 6 of 400 at 1024, on
-/// 12 cores. Under [`Threads::ONE`] or a [`Threads::Count`] budget, `f` runs at most that many tasks at once
-/// in any pool, so the large pool adds a rerun, not concurrency.
+/// (each item pushing its index under a lock) passed, on 12 cores at load 10 to 27, in 9 of 1800 trials at
+/// 16 items under [`Threads::All`] and in 1635 of 1800 under `Count(2)`; at 1024 items in 0 and 656 of 1800.
+/// The misses move with load by an order of magnitude: 29 to 272 per 300 under `Count(3)` at 16 items.
+///
+/// Under [`Threads::ONE`] or a [`Threads::Count`] budget, `f` runs at most that many tasks at once in any
+/// pool, so the large pool adds no concurrency; its threads, more than the cores, still change when those
+/// tasks run. Its two runs caught 8% (`Count(2)`, 16 items) to 72% (`Count(3)`, 128 items) of the finishing-order
+/// dependence the pools of 1 to 3 threads missed.
+///
+/// [`Threads::All`]: super::Threads::All
 ///
 /// [`Threads::ONE`]: super::Threads::ONE
 /// [`Threads::Count`]: super::Threads::Count
