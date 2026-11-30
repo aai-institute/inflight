@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Threads::group_by_key`: indices grouped by a `u32` key, stable, as where each key's run starts and a `Permutation`, which only the grouping builds, so no two positions share an image.
+
 ### Changed
 
 - **Breaking:** `testing::assert_pool_independent` returns the one-thread value, so a caller checks it further without another run; a test that ends with the call needs a semicolon.
