@@ -189,8 +189,9 @@ impl Forks {
 
 impl Threads {
     /// `f(start, chunk)` over `input` cut into chunks as [`per_task`](Self::per_task) says for
-    /// `grain`, `start` the chunk's first item; unsplit, `f(0, input)` on the calling thread. The
-    /// cuts follow the pool's size, so each item's result must not depend on where they fall.
+    /// `grain`, `start` the chunk's first item; unsplit, `f(0, input)` on the calling thread. `f`
+    /// runs once on each chunk, and the chunks together are `input`. The cuts follow the pool's
+    /// size, so each item's result must not depend on where they fall.
     pub fn for_each_chunk<P: Split>(self, input: P, grain: usize, f: impl Fn(usize, P) + Sync) {
         match self.per_task(input.n_items(), grain) {
             Some(per) => {

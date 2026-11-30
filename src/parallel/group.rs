@@ -10,8 +10,8 @@ use super::{Blocks, ListedIndex, Pieces, Threads};
 /// most one a task, so on within's 3-FE panel shuffled at 12 threads, a thread's share of the rows
 /// above 2^14 rows a thread, the grain does not move them. On the panel's row order, 160M rows at
 /// 4 threads, medians of 5 with the grains rotated, every grain from 2^10 to 2^18 lies within the
-/// others' spread in each loop (gathers of `f64` 0.220–0.255 s, of `u32` 0.210–0.240, scatters
-/// 0.232–0.257, in one session).
+/// others' spread in each loop (gathers of `f64` 0.263–0.293 s, scatters 0.267–0.292, in one
+/// session).
 pub(super) const GRAIN: usize = 1 << 14;
 /// Keys up to which items are placed by key in one pass. On 40M rows at 12 threads, one pass beats
 /// two up to 2^16 keys, uniform or with 90% of rows on 2^14 keys (at 2^16: 0.043 s against 0.063,

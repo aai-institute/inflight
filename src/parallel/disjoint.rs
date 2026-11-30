@@ -2,11 +2,12 @@
 //! items no other set holds, the sets checked once, when built, and each handed out once; through
 //! a [`Permutation`]'s images, which only the grouping builds, each index placed once; or through
 //! a chunk's runs of [`Places`](super::Places)' output, each run inside its tally. A gather fills
-//! a new vector's spare capacity, each slot by the one chunk holding it.
+//! a new vector's spare capacity, every slot written before the vector takes its length.
 #![allow(
     unsafe_code,
-    reason = "claims of one slice, each set's items to one claim; a permutation's images, a \
-              chunk's runs and a gather's chunks, each slot written by one task"
+    reason = "claims of one slice, each set's items to one claim; a permutation's images and a \
+              chunk's runs, each slot written by one task; a gather's spare capacity, every slot \
+              written before its length is set"
 )]
 
 use std::marker::PhantomData;
@@ -296,8 +297,9 @@ impl<I: ListedIndex> Permutation<I> {
                 }
             },
         );
-        // SAFETY: the chunks cover the first `n` slots, each chunk writing every slot it holds; a
-        // panic in a chunk leaves the length at zero.
+        // SAFETY: `for_each_chunk` runs the loop once on each chunk, and the chunks together are
+        // the first `n` slots, cut at the same points as `image`, which is `n` long; so the loop
+        // writes every slot before the length is set. A panic in a chunk leaves the length at zero.
         unsafe { out.set_len(n) };
         out
     }
