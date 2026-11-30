@@ -1,11 +1,12 @@
 //! One slice written by many tasks at once, each slot by one task: through a claim on a set of
 //! items no other set holds, the sets checked once, when built, and each handed out once; through
 //! a [`Permutation`]'s images, which only the grouping builds, each index placed once; or through
-//! a chunk's runs of [`Places`](super::Places)' output, each run inside its tally.
+//! a chunk's runs of [`Places`](super::Places)' output, each run inside its tally. A gather fills
+//! a new vector's spare capacity, each slot by the one chunk holding it.
 #![allow(
     unsafe_code,
-    reason = "claims of one slice, each set's items to one claim; a permutation's images and a \
-              chunk's runs, each slot written by one task"
+    reason = "claims of one slice, each set's items to one claim; a permutation's images, a \
+              chunk's runs and a gather's chunks, each slot written by one task"
 )]
 
 use std::marker::PhantomData;
@@ -278,21 +279,26 @@ impl<I: ListedIndex> Permutation<I> {
     /// # Panics
     /// If `column` is not as long as the permutation.
     #[must_use]
-    pub fn gather<T: Copy + Default + Send + Sync>(
-        &self,
-        threads: Threads,
-        column: &[T],
-    ) -> Vec<T> {
+    pub fn gather<T: Copy + Send + Sync>(&self, threads: Threads, column: &[T]) -> Vec<T> {
         let image = self.image();
-        assert_eq!(column.len(), image.len(), "a value for each image");
-        // Written in chunks into default slots, not collected: on within's 3-FE panel order,
-        // 160M `f64` at 4 threads, 0.25 s against 0.33 s through `Schedule::map`, one session.
-        let mut out = vec![T::default(); image.len()];
-        threads.for_each_chunk((image, &mut out[..]), GRAIN, |_, (image, out)| {
-            for (slot, &i) in out.iter_mut().zip(image) {
-                *slot = column[index(i)];
-            }
-        });
+        let n = image.len();
+        assert_eq!(column.len(), n, "a value for each image");
+        // Written in chunks into the output's spare capacity, not collected: on within's 3-FE panel
+        // order, 160M `f64` at 4 threads, 0.27 s against 0.40 s through `Schedule::map`, one
+        // session.
+        let mut out = Vec::with_capacity(n);
+        threads.for_each_chunk(
+            (image, &mut out.spare_capacity_mut()[..n]),
+            GRAIN,
+            |_, (image, slots)| {
+                for (slot, &i) in slots.iter_mut().zip(image) {
+                    slot.write(column[index(i)]);
+                }
+            },
+        );
+        // SAFETY: the chunks cover the first `n` slots, each chunk writing every slot it holds; a
+        // panic in a chunk leaves the length at zero.
+        unsafe { out.set_len(n) };
         out
     }
 
