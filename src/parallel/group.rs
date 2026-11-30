@@ -97,7 +97,7 @@ impl Threads {
     }
 
     /// The grouping, each of `columns` carried in the items' entries past one pass; its caller
-    /// checked that every index fits `I` and every column is as long as the keys.
+    /// checked that every column is as long as the keys.
     fn carry<I: ListedIndex, T: Copy + Default + Send + Sync, const N: usize>(
         self,
         keys: &[u32],
