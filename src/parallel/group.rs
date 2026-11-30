@@ -326,10 +326,11 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest::rstest]
     #[should_panic(expected = "a column as long as the keys")]
-    fn a_column_unlike_the_keys_panics() {
-        let _ = Threads::ONE.group_by_key_carrying::<u32, u32>(&[0, 1], 2, &[&[0]]);
+    fn a_column_unlike_the_keys_panics(#[values(1, 3)] len: usize) {
+        let column = vec![0u32; len];
+        let _ = Threads::ONE.group_by_key_carrying::<u32, u32>(&[0, 1], 2, &[&column]);
     }
 
     #[test]
