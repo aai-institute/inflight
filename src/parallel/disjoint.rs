@@ -278,9 +278,22 @@ impl<I: ListedIndex> Permutation<I> {
     /// # Panics
     /// If `column` is not as long as the permutation.
     #[must_use]
-    pub fn gather<T: Copy + Send + Sync>(&self, threads: Threads, column: &[T]) -> Vec<T> {
-        assert_eq!(column.len(), self.image().len(), "a value for each image");
-        (threads.schedule(GRAIN)).map(self.image(), |_, &i, _| column[index(i)])
+    pub fn gather<T: Copy + Default + Send + Sync>(
+        &self,
+        threads: Threads,
+        column: &[T],
+    ) -> Vec<T> {
+        let image = self.image();
+        assert_eq!(column.len(), image.len(), "a value for each image");
+        // Written in chunks into default slots, not collected: on within's 3-FE panel order,
+        // 160M `f64` at 4 threads, 0.23 s against 0.35 s through `Schedule::map`.
+        let mut out = vec![T::default(); image.len()];
+        threads.for_each_chunk((image, &mut out[..]), GRAIN, |_, (image, out)| {
+            for (slot, &i) in out.iter_mut().zip(image) {
+                *slot = column[index(i)];
+            }
+        });
+        out
     }
 
     /// `out[image[k]] = values[k]` for each position `k`, under `threads`: the inverse of
