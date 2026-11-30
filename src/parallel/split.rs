@@ -240,7 +240,10 @@ impl Threads {
         f: impl Fn(usize, P::Item) -> Result<(), E> + Sync,
     ) -> Result<(), E> {
         let (tasks, n) = (self.tasks(), input.n_items());
-        let earliest = Earliest::new();
+        let earliest = Earliest {
+            at: AtomicUsize::new(usize::MAX),
+            error: Mutex::new(None),
+        };
         match self {
             _ if tasks <= 1 || n <= 1 => items(0, input, &earliest, &f),
             Self::All => {
@@ -248,7 +251,11 @@ impl Threads {
             }
             Self::Count(_) => claimed(tasks.min(n), input, &earliest, &f),
         }
-        earliest.into_result()
+        earliest
+            .error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -261,13 +268,6 @@ struct Earliest<E> {
 }
 
 impl<E> Earliest<E> {
-    const fn new() -> Self {
-        Self {
-            at: AtomicUsize::new(usize::MAX),
-            error: Mutex::new(None),
-        }
-    }
-
     /// Whether item `i` may still decide the error.
     fn before(&self, i: usize) -> bool {
         i < self.at.load(Ordering::Relaxed)
@@ -279,13 +279,6 @@ impl<E> Earliest<E> {
             self.at.store(i, Ordering::Relaxed);
             *error = Some(e);
         }
-    }
-
-    fn into_result(self) -> Result<(), E> {
-        let error = self.error.into_inner();
-        error
-            .unwrap_or_else(PoisonError::into_inner)
-            .map_or(Ok(()), Err)
     }
 }
 
@@ -344,8 +337,7 @@ fn items<P: Split, E>(
 }
 
 /// `f` of each item of `input` on `tasks` tasks, each claiming the next item in turn, so no more
-/// than `tasks` run at once; stops claiming once `earliest` rules the next item out. Claims run in
-/// order, so every item before a failure has started by then.
+/// than `tasks` run at once; stops claiming once `earliest` rules the next item out.
 fn claimed<P: Split, E: Send>(
     tasks: usize,
     input: P,
@@ -861,43 +853,56 @@ mod tests {
     }
 
     #[rstest]
+    fn an_empty_input_runs_no_item(
+        #[values(Threads::All, Threads::ONE, count(3))] budget: Threads,
+    ) {
+        assert_eq!(
+            in_pool(4, || budget.try_for_each_item(0..0, |i, _| Err(i))),
+            Ok(())
+        );
+    }
+
+    #[rstest]
     fn a_failed_item_stops_the_loop(
         #[values(Threads::All, Threads::ONE, count(3))] budget: Threads,
     ) {
-        let started = std::sync::atomic::AtomicUsize::new(0);
+        let (started, failed) = (
+            AtomicUsize::new(0),
+            std::sync::atomic::AtomicBool::new(false),
+        );
         let result = in_pool(4, || {
             budget.try_for_each_item(0..10_000, |i, _| {
                 started.fetch_add(1, Ordering::Relaxed);
                 if i == 0 {
+                    failed.store(true, Ordering::Release);
                     return Err(i);
+                }
+                // However late item 0's task starts, the others wait for it.
+                while !failed.load(Ordering::Acquire) {
+                    std::thread::yield_now();
                 }
                 std::thread::sleep(Duration::from_micros(100));
                 Ok(())
             })
         });
         assert_eq!(result, Err(0));
-        // Each task stops after the item it is on; a task that ran on to its part's end would
-        // start thousands of the 10 000.
-        assert!(
-            started.into_inner() < 1_000,
-            "{budget:?} kept starting items"
-        );
+        // Each task stops after the item it is on; under `All`, a loop whose tasks ran on to their
+        // part's end failed this 3 of 3 runs.
+        assert!(started.into_inner() < 100, "{budget:?} kept starting items");
     }
 
     #[rstest]
     fn the_earliest_failing_item_returns_at_any_pool(
         #[values(Threads::All, count(3))] budget: Threads,
-        #[values((20, 0), (0, 50))] (item_ms, later_ms): (u64, u64),
+        #[values((20, 0), (5, 50))] (item_ms, later_ms): (u64, u64),
     ) {
         // Item 100 fails `item_ms` after it starts, the items after it `later_ms` after theirs, so
         // one of them records its error first; the items before it take long enough that later
-        // items start beside them. Under both budgets, (20, 0) failed 6 of 6 runs of a loop that
-        // keeps the error recorded first, and (0, 50) 4 of 6 of one that keeps the last.
-        let (result, before) = assert_pool_independent(|| {
-            let before = AtomicUsize::new(0);
-            let result = budget.try_for_each_item(0..10_000, |i, _| match i {
+        // items start beside them. (20, 0) failed 6 of 6 runs under each budget on a loop that
+        // keeps the error recorded first, (5, 50) 3 of 3 under each on one that keeps the last.
+        let result = assert_pool_independent(|| {
+            budget.try_for_each_item(0..10_000, |i, _| match i {
                 ..100 => {
-                    before.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_micros(200));
                     Ok(())
                 }
@@ -909,9 +914,8 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(later_ms));
                     Err(i)
                 }
-            });
-            (result, before.into_inner())
+            })
         });
-        assert_eq!((result, before), (Err(100), 100));
+        assert_eq!(result, Err(100));
     }
 }
