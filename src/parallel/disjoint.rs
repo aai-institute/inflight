@@ -89,18 +89,25 @@ impl<I: ListedIndex> Partition<I> {
         for k in 0..partition.len() {
             match partition.members(k) {
                 Members::Run { start, len } => mark(&mut seen, start..start + len)?,
-                Members::Listed(listed) => {
-                    listed
-                        .iter()
-                        .try_for_each(|&i| match i.to_u64() < n as u64 {
-                            true => mark(&mut seen, index(i)..index(i) + 1),
-                            false => Err(PartitionError::OutOfBounds),
-                        })?;
-                }
+                Members::Listed(listed) => mark_listed(&mut seen, n, listed)?,
             }
         }
         Ok(partition)
     }
+}
+
+/// Marks each of `listed` in `seen`, each below `n`.
+pub(super) fn mark_listed<I: ListedIndex>(
+    seen: &mut [u64],
+    n: usize,
+    listed: &[I],
+) -> Result<(), PartitionError> {
+    listed
+        .iter()
+        .try_for_each(|&i| match i.to_u64() < n as u64 {
+            true => mark(seen, index(i)..index(i) + 1),
+            false => Err(PartitionError::OutOfBounds),
+        })
 }
 
 /// Marks `run` in `seen`, one bit per index, a word at a time; an index marked already is in two
@@ -238,6 +245,7 @@ macro_rules! index {
             }
             #[inline(always)]
             fn from_usize(i: usize) -> Self {
+                debug_assert!(Self::fits(i), "an index that fits");
                 i as $t
             }
         }

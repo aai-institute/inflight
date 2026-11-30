@@ -2,7 +2,8 @@
 //! where each key's run starts and the order as a [`Permutation`]. Grouping places each item's index
 //! once, and nothing outside this module builds a `Permutation`, so it is one by construction.
 
-use super::{Blocks, ListedIndex, Partition, Pieces, Set, Threads};
+use super::disjoint::mark_listed;
+use super::{Blocks, ListedIndex, Pieces, Threads};
 
 /// Items per chunk of a grouping's count, at least. On within's 3-FE panel shuffled at 12 threads,
 /// a grouping's chunks are a thread's share of the rows above 2^14 rows a thread, so there it does
@@ -30,8 +31,9 @@ impl<I: ListedIndex> Permutation<I> {
     fn placed(image: Box<[I]>) -> Self {
         if cfg!(debug_assertions) {
             let n = image.len();
-            let once = Partition::new(n, image.clone(), [Set::Listed { len: n }]).is_ok();
-            assert!(once, "each index placed once");
+            let mut seen = vec![0; n.div_ceil(64)];
+            let once = mark_listed(&mut seen, n, &image);
+            assert!(once.is_ok(), "each index placed once: {once:?}");
         }
         Self { image }
     }
@@ -91,8 +93,9 @@ impl Threads {
             Blocks::new(&mut offsets[..n_keys], 1 << RANGE_BITS),
         );
         // A range of more than a task's share of the items, as many keys hold, splits across the
-        // threads its task leaves it: all of them under `All`.
-        let (share, within) = (n.div_ceil(self.tasks()), self.within_task(self.tasks()));
+        // threads its task leaves it, of the ranges running at once: all of them under `All`.
+        let share = n.div_ceil(self.tasks());
+        let within = self.within_task(self.tasks().min(n_ranges));
         self.for_each_item(ranges, |r, (pairs, order, (first, offsets))| {
             let by_key = |&(k, _): &(u32, I)| k as usize - first;
             let index = |_, &(_, i): &(u32, I)| i;
