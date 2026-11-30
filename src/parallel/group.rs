@@ -3,7 +3,7 @@
 //! once, and nothing outside this module builds a `Permutation`, so it is one by construction.
 
 use super::disjoint::mark_listed;
-use super::{Blocks, ListedIndex, Pieces, Threads};
+use super::{Blocks, ListedIndex, Pieces, Places, Split, Threads};
 
 /// Items per chunk of a grouping's count, at least, and positions per task of a [`Permutation`]'s
 /// gather or scatter under `All` (a count cuts those by its share). A count's chunks are also at
@@ -62,9 +62,34 @@ impl Threads {
         keys: &[u32],
         n_keys: usize,
     ) -> (Vec<usize>, Permutation<I>) {
+        let (offsets, order, []) = self.group_by_key_carrying::<I, u32, 0>(keys, n_keys, []);
+        (offsets, order)
+    }
+
+    /// [`group_by_key`](Self::group_by_key), with each of `columns` in the grouped order:
+    /// `carried[c][k] = columns[c][image[k]]`. Past one pass the columns ride with the items
+    /// through both passes, read in input order, instead of gathered after; in one pass they are
+    /// gathered through the order.
+    ///
+    /// # Panics
+    /// If a key is not below `n_keys`, an index does not fit `I`, or a column is not as long as
+    /// the keys.
+    pub fn group_by_key_carrying<I: ListedIndex, T, const N: usize>(
+        self,
+        keys: &[u32],
+        n_keys: usize,
+        columns: [&[T]; N],
+    ) -> (Vec<usize>, Permutation<I>, [Vec<T>; N])
+    where
+        T: Copy + Default + Send + Sync,
+    {
         let n = keys.len();
         let fits = I::fits(n.saturating_sub(1));
         assert!(fits, "every index fits the order's index type");
+        assert!(
+            columns.iter().all(|c| c.len() == n),
+            "a column as long as the keys"
+        );
         let mut offsets = vec![0; n_keys + 1];
         offsets[n_keys] = n;
         let mut order = vec![I::from_usize(0); n];
@@ -72,70 +97,129 @@ impl Threads {
             let by_key = |&k: &u32| k as usize;
             // A chunk of at least as many items as keys holds its row of counts in 8 B/obs at most.
             let grain = GRAIN.max(n_keys);
-            let at = |i, _: &u32| I::from_usize(i);
-            self.place_by_key(
-                grain,
-                keys,
-                by_key,
-                at,
-                &mut order,
-                &mut offsets[..n_keys],
-                0,
-            );
-            return (offsets, Permutation::placed(order.into_boxed_slice()));
+            let places = self.tally(grain, keys, by_key, &mut offsets[..n_keys], 0);
+            fill(&places, keys, by_key, |i, _| I::from_usize(i), &mut order);
+            let order = Permutation::placed(order.into_boxed_slice());
+            let carried = columns.map(|column| order.gather(self, column));
+            return (offsets, order, carried);
         }
         let n_ranges = n_keys.div_ceil(1 << RANGE_BITS);
         let mut range_starts = vec![n; n_ranges + 1];
-        let mut pairs = vec![(0u32, I::from_usize(0)); n];
         let by_range = |&k: &u32| (k >> RANGE_BITS) as usize;
-        let pair = |i, &k: &u32| (k, I::from_usize(i));
         let starts = &mut range_starts[..n_ranges];
-        self.place_by_key(GRAIN, keys, by_range, pair, &mut pairs, starts, 0);
+        let places = self.tally(GRAIN, keys, by_range, starts, 0);
+        // Each item's key, index and carried values, placed by range in one pass.
+        let mut entries = vec![(0, I::from_usize(0), [T::default(); N]); n];
+        places.place(keys, &mut entries, |start, keys, slots| {
+            for (i, &k) in (start..).zip(keys) {
+                let values = columns.map(|column| column[i]);
+                slots.push(by_range(&k), (k, I::from_usize(i), values));
+            }
+        });
+        let mut carried = [(); N].map(|()| vec![T::default(); n]);
         let ranges = (
-            Pieces::new(&pairs[..], &range_starts),
+            Pieces::new(&entries[..], &range_starts),
             Pieces::new(&mut order[..], &range_starts),
+            Pieces::new(Columns::new(&mut carried, n), &range_starts),
             Blocks::new(&mut offsets[..n_keys], 1 << RANGE_BITS),
         );
         // A range of more than a task's share of the items, as many keys hold, splits across the
         // threads its task leaves it, of the ranges running at once: all of them under `All`.
         let share = n.div_ceil(self.tasks());
         let within = self.within_task(self.tasks().min(n_ranges));
-        self.for_each_item(ranges, |r, (pairs, order, (first, offsets))| {
-            let by_key = |&(k, _): &(u32, I)| k as usize - first;
-            let index = |_, &(_, i): &(u32, I)| i;
-            within.place_by_key(share, pairs, by_key, index, order, offsets, range_starts[r]);
+        self.for_each_item(ranges, |r, (entries, order, carried, (first, offsets))| {
+            let by_key = |&(k, _, _): &(u32, I, [T; N])| k as usize - first;
+            let places = within.tally(share, entries, by_key, offsets, range_starts[r]);
+            fill(&places, entries, by_key, |_, &(_, i, _)| i, order);
+            for (c, out) in carried.columns.into_iter().enumerate() {
+                fill(&places, entries, by_key, |_, (_, _, values)| values[c], out);
+            }
         });
-        (offsets, Permutation::placed(order.into_boxed_slice()))
+        (
+            offsets,
+            Permutation::placed(order.into_boxed_slice()),
+            carried,
+        )
     }
 
-    /// `out` holds `entry(i, item)` of each item, grouped by `key(item)` in input order, and
-    /// `offsets[k]` is where key `k`'s entries start, after `base`, one offset a key; in chunks of
-    /// at least `grain` items.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one pass of the grouping, named at its call"
-    )]
-    fn place_by_key<T: Sync, O: Send>(
+    /// Where each of `items`' entries goes, grouped by `key(item)` in input order: `offsets[k]`
+    /// where key `k`'s entries start, after `base`, one offset a key; in chunks of at least
+    /// `grain` items.
+    fn tally<T: Sync>(
         self,
         grain: usize,
         items: &[T],
         key: impl Fn(&T) -> usize + Sync,
-        entry: impl Fn(usize, &T) -> O + Sync,
-        out: &mut [O],
         offsets: &mut [usize],
         base: usize,
-    ) {
+    ) -> Places {
         let places = self.places(items, grain, offsets.len(), |_, items, counts| {
             items.iter().for_each(|item| counts[key(item)] += 1);
         });
         for (o, p) in offsets.iter_mut().zip(places.offsets()) {
             *o = base + p;
         }
-        places.place(items, out, |start, items, slots| {
-            for (i, item) in (start..).zip(items) {
-                slots.push(key(item), entry(i, item));
-            }
+        places
+    }
+}
+
+/// `out` holds `entry(i, item)` of each of `items`, where `places`, tallied by `key`, puts it.
+fn fill<T: Sync, O: Send>(
+    places: &Places,
+    items: &[T],
+    key: impl Fn(&T) -> usize + Sync,
+    entry: impl Fn(usize, &T) -> O + Sync,
+    out: &mut [O],
+) {
+    places.place(items, out, |start, items, slots| {
+        for (i, item) in (start..).zip(items) {
+            slots.push(key(item), entry(i, item));
+        }
+    });
+}
+
+/// Carried columns of one length, cut together.
+struct Columns<'c, T, const N: usize> {
+    columns: [&'c mut [T]; N],
+    len: usize,
+}
+
+impl<'c, T, const N: usize> Columns<'c, T, N> {
+    fn new(columns: &'c mut [Vec<T>; N], len: usize) -> Self {
+        Self {
+            columns: columns.each_mut().map(|c| &mut c[..len]),
+            len,
+        }
+    }
+}
+
+impl<'c, T: Send, const N: usize> Split for Columns<'c, T, N> {
+    type Item = [&'c mut T; N];
+    fn n_items(&self) -> usize {
+        self.len
+    }
+    fn split_at(self, mid: usize) -> (Self, Self) {
+        let mut left = self.columns;
+        let right = std::array::from_fn(|c| {
+            let (l, r) = std::mem::take(&mut left[c]).split_at_mut(mid);
+            left[c] = l;
+            r
         });
+        let len = |columns: &[&mut [T]; N], all| columns.first().map_or(all, |c| c.len());
+        let (left_len, right_len) = (len(&left, mid), len(&right, self.len - mid));
+        (
+            Self {
+                columns: left,
+                len: left_len,
+            },
+            Self {
+                columns: right,
+                len: right_len,
+            },
+        )
+    }
+    fn into_item(self) -> Self::Item {
+        self.columns.map(|c| &mut c[0])
     }
 }
 
@@ -182,6 +266,41 @@ mod tests {
             assert_eq!(order, sorted, "{threads:?}");
             assert_eq!(offsets, counted, "{threads:?}");
         }
+    }
+
+    /// Columns carried through the grouping are the gathered ones, the offsets and order as
+    /// [`Threads::group_by_key`]'s, under every budget, in one pass and in two.
+    #[rstest::rstest]
+    fn carried_columns_are_the_gathered_ones_under_every_budget(
+        #[values(ONE_PASS_KEYS, ONE_PASS_KEYS + 1)] n_keys: usize,
+    ) {
+        let n = 300_000;
+        let keys: Vec<u32> = (0..n)
+            .map(|i| ((i * 7_919 + i / 3) % n_keys) as u32)
+            .collect();
+        let a: Vec<u32> = (0..n).map(|i| ((i * 31) % 97) as u32).collect();
+        let b: Vec<u32> = (0..n).map(|i| ((i * 17) % 1_000) as u32).collect();
+        let (offsets, order) = Threads::ONE.group_by_key::<u32>(&keys, n_keys);
+        let gathered = [&a, &b].map(|c| order.gather(Threads::ONE, c));
+        let count = |n| Threads::Count(NonZeroUsize::new(n).unwrap());
+        let budgets = [Threads::All, Threads::ONE, count(2), count(3), count(7)];
+        let carried = assert_pool_independent(|| {
+            budgets.map(|threads| {
+                let (offsets, order, carried) =
+                    threads.group_by_key_carrying::<u32, _, 2>(&keys, n_keys, [&a, &b]);
+                (offsets, order.image().to_vec(), carried)
+            })
+        });
+        for (threads, carried) in budgets.iter().zip(carried) {
+            let want = (offsets.clone(), order.image().to_vec(), gathered.clone());
+            assert_eq!(carried, want, "{threads:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a column as long as the keys")]
+    fn a_column_unlike_the_keys_panics() {
+        let _ = Threads::ONE.group_by_key_carrying::<u32, u32, 1>(&[0, 1], 2, [&[0]]);
     }
 
     #[test]
