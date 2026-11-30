@@ -289,14 +289,17 @@ impl<E> Earliest<E> {
     }
 }
 
-/// The first item of `rest` and the items after it, if any: an input is cut strictly inside, so
-/// the last item goes whole.
-fn split_first<P: Split>(rest: P) -> (P::Item, Option<P>) {
-    if rest.n_items() == 1 {
-        return (rest.into_item(), None);
+/// The first item of `rest` and the items after it, if any; `None` for an empty input. An input
+/// is cut strictly inside, so the last item goes whole.
+fn split_first<P: Split>(rest: P) -> Option<(P::Item, Option<P>)> {
+    match rest.n_items() {
+        0 => None,
+        1 => Some((rest.into_item(), None)),
+        _ => {
+            let (item, tail) = rest.split_at(1);
+            Some((item.into_item(), Some(tail)))
+        }
     }
-    let (item, tail) = rest.split_at(1);
-    (item.into_item(), Some(tail))
 }
 
 /// `f` of `input` cut at whole multiples of `per`, one task per chunk, the results in order.
@@ -328,9 +331,11 @@ fn items<P: Split, E>(
     earliest: &Earliest<E>,
     f: &impl Fn(usize, P::Item) -> Result<(), E>,
 ) {
-    let mut rest = (rest.n_items() > 0).then_some(rest);
-    while let Some(part) = rest.filter(|_| earliest.before(start)) {
-        let (item, tail) = split_first(part);
+    let mut rest = Some(rest);
+    while let Some((item, tail)) = rest
+        .filter(|_| earliest.before(start))
+        .and_then(split_first)
+    {
         if let Err(e) = f(start, item) {
             return earliest.fail(start, e);
         }
@@ -347,11 +352,11 @@ fn claimed<P: Split, E: Send>(
     earliest: &Earliest<E>,
     f: &(impl Fn(usize, P::Item) -> Result<(), E> + Sync),
 ) {
-    let next = Mutex::new((0, (input.n_items() > 0).then_some(input)));
+    let next = Mutex::new((0, Some(input)));
     let claim = || {
         let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
         let (start, rest) = (next.0, next.1.take()?);
-        let (item, tail) = split_first(rest);
+        let (item, tail) = split_first(rest)?;
         *next = (start + 1, tail);
         Some((start, item))
     };
@@ -871,6 +876,8 @@ mod tests {
             })
         });
         assert_eq!(result, Err(0));
+        // Each task stops after the item it is on; a task that ran on to its part's end would
+        // start thousands of the 10 000.
         assert!(
             started.into_inner() < 1_000,
             "{budget:?} kept starting items"
@@ -884,7 +891,8 @@ mod tests {
     ) {
         // Item 100 fails `item_ms` after it starts, the items after it `later_ms` after theirs, so
         // one of them records its error first; the items before it take long enough that later
-        // items start beside them.
+        // items start beside them. Under both budgets, (20, 0) failed 6 of 6 runs of a loop that
+        // keeps the error recorded first, and (0, 50) 4 of 6 of one that keeps the last.
         let (result, before) = assert_pool_independent(|| {
             let before = AtomicUsize::new(0);
             let result = budget.try_for_each_item(0..10_000, |i, _| match i {
