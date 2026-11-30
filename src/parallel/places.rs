@@ -7,9 +7,8 @@
     reason = "chunks write one output at once, each push checked inside its own run"
 )]
 
-use std::marker::PhantomData;
-
 use super::budget::bounded_per;
+use super::disjoint::Shared;
 use super::{fold_leaves, Blocks, Chunks, Split, Threads};
 
 /// Where each chunk of an input places its entries of each bucket, from a tally of them.
@@ -100,10 +99,7 @@ impl Places {
     ) {
         assert_eq!(input.n_items(), self.len, "the tallied input");
         assert_eq!(out.len(), self.total, "an output as long as the tally");
-        let out = Output {
-            ptr: out.as_mut_ptr(),
-            _out: PhantomData,
-        };
+        let out = Shared::new(out);
         let (nb, n_chunks) = (self.n_buckets, fold_leaves(self.len, self.per));
         // Each chunk's cursors, one per bucket, from where its runs start: a copy, so a fill that
         // panics leaves the starts as they were.
@@ -136,18 +132,9 @@ impl Places {
     }
 }
 
-/// The output that chunks place into at once.
-struct Output<'o, O> {
-    ptr: *mut O,
-    _out: PhantomData<&'o mut [O]>,
-}
-
-// SAFETY: each slot is written by the one chunk whose run holds it (see `Slots::push`).
-unsafe impl<O: Send> Sync for Output<'_, O> {}
-
 /// One chunk's runs of the output, by bucket, each filled from its first slot.
 pub struct Slots<'s, O> {
-    out: &'s Output<'s, O>,
+    out: &'s Shared<'s, O>,
     /// The slot each bucket's next entry lands in.
     next: &'s mut [usize],
     /// Where each bucket's run ends, but the last bucket's run of the last chunk.
@@ -172,8 +159,8 @@ impl<O> Slots<'_, O> {
         assert!(k < self.end(bucket), "no more pushes than tallied");
         // SAFETY: `k` is inside this chunk's run of `bucket`, which no other chunk writes: the runs
         // are disjoint, each inside the output (`end` at most the total, the output's length),
-        // and each chunk's slots go to one task. The slot holds a value, which the write drops.
-        unsafe { *self.out.ptr.add(k) = value };
+        // and each chunk's slots go to one task.
+        unsafe { self.out.write(k, value) };
         self.next[bucket] = k + 1;
     }
 

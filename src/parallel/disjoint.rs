@@ -1,12 +1,22 @@
-//! One slice written by many tasks at once, each through a claim on a set of items no other set
-//! holds: the sets are checked once, when built, and each is handed out once.
+//! One slice written by many tasks at once, each slot by one task: through a claim on a set of
+//! items no other set holds, the sets checked once, when built, and each handed out once; or
+//! through a [`Permutation`]'s images, which only the grouping builds, each index placed once.
 #![allow(
     unsafe_code,
-    reason = "claims of one slice, each set's items to one claim"
+    reason = "claims of one slice, each set's items to one claim; a permutation's images, each \
+              written by the one task holding its position"
 )]
 
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::{Permutation, Threads};
+
+/// Positions per task of a [`Permutation`]'s gather or scatter, at least, under `All`; a count cuts
+/// a large input by its share alone. On within's 3-FE panel's row order, 160M rows at 4 threads,
+/// medians of 5 with the grains rotated: flat from 2^10 to 2^18 within spread (gathers of `f64`
+/// 0.337–0.349 s, of `u32` 0.328–0.334, scatters 0.237–0.252); 2^14, the grouping's grain.
+const PERMUTE_GRAIN: usize = 1 << 14;
 
 /// Sets of indices below `n`, no index in two: each a run of consecutive indices storing none, or
 /// listed.
@@ -266,6 +276,67 @@ fn index<I: ListedIndex>(i: I) -> usize {
     i.to_u64() as usize
 }
 
+impl<I: ListedIndex> Permutation<I> {
+    /// `out[k] = column[image[k]]` for each position `k`, under `threads`.
+    ///
+    /// # Panics
+    /// If `column` is not as long as the permutation.
+    #[must_use]
+    pub fn gather<T: Copy + Send + Sync>(&self, threads: Threads, column: &[T]) -> Vec<T> {
+        assert_eq!(column.len(), self.image().len(), "a value for each image");
+        (threads.schedule(PERMUTE_GRAIN)).map(self.image(), |_, &i, _| column[index(i)])
+    }
+
+    /// `out[image[k]] = values[k]` for each position `k`, under `threads`: the inverse of
+    /// [`gather`](Self::gather).
+    ///
+    /// # Panics
+    /// If `values` or `out` is not as long as the permutation.
+    pub fn scatter<T: Copy + Send + Sync>(&self, threads: Threads, values: &[T], out: &mut [T]) {
+        let image = self.image();
+        assert_eq!(values.len(), image.len(), "a value for each position");
+        assert_eq!(out.len(), image.len(), "a slot for each image");
+        let out = Shared::new(out);
+        threads.for_each_chunk((image, values), PERMUTE_GRAIN, |_, (image, values)| {
+            for (&i, &v) in image.iter().zip(values) {
+                // SAFETY: each image is below the length of `out`, and no two positions share one
+                // (only the grouping builds a permutation, placing each index once), so each slot
+                // is written once, by the one task holding its position.
+                unsafe { out.write(index(i), v) };
+            }
+        });
+    }
+}
+
+/// A slice that tasks write at once, each slot by one task, as its caller vouches: a chunk's runs
+/// of [`Places`](super::Places)' output, a [`Permutation`]'s images.
+pub(crate) struct Shared<'o, T> {
+    ptr: *mut T,
+    _out: PhantomData<&'o mut [T]>,
+}
+
+// SAFETY: each slot is written by one task (see `Slots::push` and `Permutation::scatter`).
+unsafe impl<T: Send> Sync for Shared<'_, T> {}
+
+impl<'o, T> Shared<'o, T> {
+    pub(crate) fn new(out: &'o mut [T]) -> Self {
+        Self {
+            ptr: out.as_mut_ptr(),
+            _out: PhantomData,
+        }
+    }
+
+    /// `value` into slot `i`, dropping the value it held.
+    ///
+    /// # Safety
+    /// `i` is below the slice's length, and no other task touches slot `i` meanwhile.
+    #[inline(always)]
+    pub(crate) unsafe fn write(&self, i: usize, value: T) {
+        // SAFETY: as the caller promises; the slot holds a value, which the write drops.
+        unsafe { *self.ptr.add(i) = value };
+    }
+}
+
 /// A slice that tasks write at once, each through the [`Claim`]s of sets [`claims`](Self::claims)
 /// hands it.
 pub struct Disjoint<'x, I, V> {
@@ -465,6 +536,50 @@ mod tests {
         });
         assert_eq!(x, [1, 1, 1, 2, 5, 4, 2, 3, 3, 0]);
         assert_eq!(Disjoint::new(&mut x, &partition).claims(0).count(), 5);
+    }
+
+    /// A scatter inverts the gather, both the serial loops and the gather rayon's collect, under
+    /// every budget and on pools of each size, for orders grouped in one pass and in two.
+    #[rstest]
+    fn a_scatter_inverts_the_gather_under_every_budget(#[values(1_009, 70_001)] n_keys: u32) {
+        use rayon::prelude::*;
+        let n = 100_003u32;
+        let keys: Vec<u32> = (0..n).map(|k| (k * 7_919) % n_keys).collect();
+        let (_, permutation) = Threads::All.group_by_key::<u32>(&keys, n_keys as usize);
+        let column: Vec<u64> = (0..u64::from(n)).map(|k| k * 3 + 1).collect();
+        let image = permutation.image();
+        let serial: Vec<u64> = image.iter().map(|&i| column[i as usize]).collect();
+        let collected: Vec<u64> = image.par_iter().map(|&i| column[i as usize]).collect();
+        assert_eq!(collected, serial);
+        let count = |n| Threads::Count(std::num::NonZeroUsize::new(n).unwrap());
+        let budgets = [Threads::All, Threads::ONE, count(2), count(3), count(7)];
+        let round_trips = crate::parallel::testing::assert_pool_independent(|| {
+            budgets.map(|threads| {
+                let gathered = permutation.gather(threads, &column);
+                let mut back = vec![0; column.len()];
+                permutation.scatter(threads, &gathered, &mut back);
+                (gathered, back)
+            })
+        });
+        for (threads, (gathered, back)) in budgets.iter().zip(round_trips) {
+            assert_eq!(gathered, serial, "{threads:?}");
+            assert_eq!(back, column, "{threads:?}");
+        }
+    }
+
+    #[rstest]
+    #[should_panic(expected = "a value for each image")]
+    #[case(3, 3)]
+    #[should_panic(expected = "a value for each position")]
+    #[case(2, 3)]
+    #[should_panic(expected = "a slot for each image")]
+    #[case(3, 2)]
+    fn a_length_unlike_the_permutations_panics(#[case] values: usize, #[case] out: usize) {
+        let (_, permutation) = Threads::ONE.group_by_key::<u32>(&[1, 0, 1], 2);
+        if values == out {
+            let _ = permutation.gather(Threads::ONE, &[0.0; 2]);
+        }
+        permutation.scatter(Threads::ONE, &vec![0.0; values], &mut vec![0.0; out]);
     }
 
     #[test]
