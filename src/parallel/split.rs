@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rayon::iter::ParallelIterator;
@@ -228,27 +228,65 @@ impl Threads {
     }
 
     /// [`for_each_item`](Self::for_each_item) for an `f` that may fail. Once an item fails, the
-    /// others stop starting items as they see it: some may still start, running ones finish, and
-    /// which of several errors returns is unspecified.
+    /// items after it stop starting as tasks see it, and every item before it still runs, so the
+    /// error is the first failing item's, as in a serial loop, at any thread count. A stop `f`
+    /// returns counts as an error like any other: whichever comes first by index returns.
     ///
     /// # Errors
-    /// An error of `f`.
+    /// The error of the first item that fails.
     pub fn try_for_each_item<P: Split, E: Send>(
         self,
         input: P,
         f: impl Fn(usize, P::Item) -> Result<(), E> + Sync,
     ) -> Result<(), E> {
         let (tasks, n) = (self.tasks(), input.n_items());
-        let failed = AtomicBool::new(false);
-        if tasks <= 1 || n <= 1 {
-            return items(0, input, &failed, &f);
-        }
-        let run = |i, item| f(i, item).inspect_err(|_| failed.store(true, Ordering::Release));
+        let first = First::new();
         match self {
-            Self::All => {
-                par_split(input).try_for_each(|(start, part)| items(start, part, &failed, &run))
-            }
-            Self::Count(_) => claimed(tasks.min(n), input, &failed, &run),
+            _ if tasks <= 1 || n <= 1 => items(0, input, &first, &f),
+            Self::All => par_split(input).for_each(|(start, part)| items(start, part, &first, &f)),
+            Self::Count(_) => claimed(tasks.min(n), input, &first, &f),
+        }
+        first.into_result()
+    }
+}
+
+/// The first failing item's error among those seen so far.
+struct First<E> {
+    /// Its index; `usize::MAX` before any fails. Only falls, so an item it rules out never
+    /// precedes the error returned.
+    at: AtomicUsize,
+    error: Mutex<Option<(usize, E)>>,
+}
+
+impl<E> First<E> {
+    const fn new() -> Self {
+        Self {
+            at: AtomicUsize::new(usize::MAX),
+            error: Mutex::new(None),
+        }
+    }
+
+    /// Whether item `i` may still decide the error.
+    fn before(&self, i: usize) -> bool {
+        i < self.at.load(Ordering::Relaxed)
+    }
+
+    fn fail(&self, i: usize, e: E) {
+        self.at.fetch_min(i, Ordering::Relaxed);
+        let mut error = self.error.lock().unwrap_or_else(PoisonError::into_inner);
+        if error.as_ref().is_none_or(|&(at, _)| i < at) {
+            *error = Some((i, e));
+        }
+    }
+
+    fn into_result(self) -> Result<(), E> {
+        match self
+            .error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
         }
     }
 }
@@ -274,34 +312,39 @@ fn chunks<P: Split, R: Send>(
     left
 }
 
-/// `f` of each item of `rest` in order, the first item `start`, until one fails or `failed` is
-/// raised.
+/// `f` of each item of `rest` in order, the first item `start`, until one fails or `first` rules
+/// the next out.
 fn items<P: Split, E>(
     mut start: usize,
     mut rest: P,
-    failed: &AtomicBool,
+    first: &First<E>,
     f: &impl Fn(usize, P::Item) -> Result<(), E>,
-) -> Result<(), E> {
-    while rest.n_items() > 0 && !failed.load(Ordering::Acquire) {
+) {
+    while rest.n_items() > 0 && first.before(start) {
         // The last item goes whole: an input is cut strictly inside.
-        if rest.n_items() == 1 {
-            return f(start, rest.into_item());
+        let (item, tail) = if rest.n_items() == 1 {
+            (rest, None)
+        } else {
+            let (item, tail) = rest.split_at(1);
+            (item, Some(tail))
+        };
+        if let Err(e) = f(start, item.into_item()) {
+            return first.fail(start, e);
         }
-        let (item, tail) = rest.split_at(1);
-        f(start, item.into_item())?;
+        let Some(tail) = tail else { return };
         (start, rest) = (start + 1, tail);
     }
-    Ok(())
 }
 
 /// `f` of each item of `input` on `tasks` tasks, each claiming the next item in turn, so no more
-/// than `tasks` run at once; stops claiming once `failed` is raised.
+/// than `tasks` run at once; stops claiming once `first` rules the next item out. Claims run in
+/// order, so every item before a failure has started by then.
 fn claimed<P: Split, E: Send>(
     tasks: usize,
     input: P,
-    failed: &AtomicBool,
+    first: &First<E>,
     f: &(impl Fn(usize, P::Item) -> Result<(), E> + Sync),
-) -> Result<(), E> {
+) {
     let next = Mutex::new((0, Some(input)));
     let claim = || {
         let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
@@ -316,22 +359,13 @@ fn claimed<P: Split, E: Send>(
             }
         }
     };
-    let error = Mutex::new(None);
     workers(tasks, &|| {
-        while !failed.load(Ordering::Acquire) {
-            let Some((i, item)) = claim() else { break };
+        while let Some((i, item)) = claim().filter(|&(i, _)| first.before(i)) {
             if let Err(e) = f(i, item) {
-                error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_or_insert(e);
+                first.fail(i, e);
             }
         }
     });
-    match error.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
 }
 
 /// `work` on each of `n` tasks at once.
@@ -842,5 +876,22 @@ mod tests {
         });
         assert_eq!(result, Err(0));
         assert!(started.into_inner() < 10_000, "{budget:?} ran every item");
+    }
+
+    #[rstest]
+    fn the_first_failing_item_returns_at_any_pool(
+        #[values(Threads::All, count(3))] budget: Threads,
+    ) {
+        // Later items fail at once while earlier ones are still running: a serial loop returns 100.
+        let first = assert_pool_independent(|| {
+            budget.try_for_each_item(0..10_000, |i, _| match i {
+                ..100 => {
+                    std::thread::sleep(Duration::from_micros(200));
+                    Ok(())
+                }
+                _ => Err(i),
+            })
+        });
+        assert_eq!(first, Err(100));
     }
 }

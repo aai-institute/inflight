@@ -194,3 +194,4 @@ Where to put them:
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap. Callers who want less ignore what they don't need; nobody can get more than you report.
 - Many short tasks: one scope for the scheduler with `advance(1, ..)` and a lazy `event`, rather than a scope per task.
+- **In a parallel loop, check between its phases.** Only `Threads::try_for_each_item` ends early on a check's `Err`, and it returns the first failing item's error, a stop included. Check inside it only when the loop's output is dropped on a stop: the items that ran have written theirs, the others have not.
