@@ -286,7 +286,7 @@ impl<I: ListedIndex> Permutation<I> {
         let image = self.image();
         assert_eq!(column.len(), image.len(), "a value for each image");
         // Written in chunks into default slots, not collected: on within's 3-FE panel order,
-        // 160M `f64` at 4 threads, 0.23 s against 0.35 s through `Schedule::map`.
+        // 160M `f64` at 4 threads, 0.25 s against 0.33 s through `Schedule::map`, one session.
         let mut out = vec![T::default(); image.len()];
         threads.for_each_chunk((image, &mut out[..]), GRAIN, |_, (image, out)| {
             for (slot, &i) in out.iter_mut().zip(image) {

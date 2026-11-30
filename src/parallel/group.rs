@@ -9,8 +9,8 @@ use super::{Blocks, ListedIndex, Pieces, Threads};
 /// gather or scatter under `All` (a count cuts those by its share). A count's chunks are also at
 /// most one a task, so on within's 3-FE panel shuffled at 12 threads, a thread's share of the rows
 /// above 2^14 rows a thread, the grain does not move them. On the panel's row order, 160M rows at
-/// 4 threads, medians of 5 with the grains rotated, a gather or scatter is flat from 2^10 to 2^18
-/// within spread (gathers of `f64` 0.234–0.265 s, of `u32` 0.221–0.254, scatters 0.246–0.269).
+/// 4 threads, medians of 5 with the grains rotated, no grain from 2^10 to 2^18 is fastest for every
+/// loop (gathers of `f64` 0.220–0.255 s, of `u32` 0.210–0.240, scatters 0.232–0.257).
 pub(super) const GRAIN: usize = 1 << 14;
 /// Keys up to which items are placed by key in one pass. On 40M rows at 12 threads, one pass beats
 /// two up to 2^16 keys, uniform or with 90% of rows on 2^14 keys (at 2^16: 0.043 s against 0.063,
