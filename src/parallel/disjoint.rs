@@ -1,10 +1,11 @@
 //! One slice written by many tasks at once, each slot by one task: through a claim on a set of
-//! items no other set holds, the sets checked once, when built, and each handed out once; or
-//! through a [`Permutation`]'s images, which only the grouping builds, each index placed once.
+//! items no other set holds, the sets checked once, when built, and each handed out once; through
+//! a [`Permutation`]'s images, which only the grouping builds, each index placed once; or through
+//! a chunk's runs of [`Places`](super::Places)' output, each run inside its tally.
 #![allow(
     unsafe_code,
-    reason = "claims of one slice, each set's items to one claim; a permutation's images, each \
-              written by the one task holding its position"
+    reason = "claims of one slice, each set's items to one claim; a permutation's images and a \
+              chunk's runs, each slot written by one task"
 )]
 
 use std::marker::PhantomData;
@@ -15,8 +16,8 @@ use super::{Permutation, Threads};
 /// Positions per task of a [`Permutation`]'s gather or scatter, at least, under `All`; a count cuts
 /// a large input by its share alone. On within's 3-FE panel's row order, 160M rows at 4 threads,
 /// medians of 5 with the grains rotated: flat from 2^10 to 2^18 within spread (gathers of `f64`
-/// 0.337–0.349 s, of `u32` 0.328–0.334, scatters 0.237–0.252); 2^14, the grouping's grain.
-const PERMUTE_GRAIN: usize = 1 << 14;
+/// 0.337–0.349 s, of `u32` 0.328–0.334, scatters 0.237–0.252), so the grouping's grain.
+const PERMUTE_GRAIN: usize = super::group::GRAIN;
 
 /// Sets of indices below `n`, no index in two: each a run of consecutive indices storing none, or
 /// listed.
@@ -296,7 +297,7 @@ impl<I: ListedIndex> Permutation<I> {
         let image = self.image();
         assert_eq!(values.len(), image.len(), "a value for each position");
         assert_eq!(out.len(), image.len(), "a slot for each image");
-        let out = Shared::new(out);
+        let out = OneWriter::new(out);
         threads.for_each_chunk((image, values), PERMUTE_GRAIN, |_, (image, values)| {
             for (&i, &v) in image.iter().zip(values) {
                 // SAFETY: each image is below the length of `out`, and no two positions share one
@@ -308,20 +309,22 @@ impl<I: ListedIndex> Permutation<I> {
     }
 }
 
-/// A slice that tasks write at once, each slot by one task, as its caller vouches: a chunk's runs
-/// of [`Places`](super::Places)' output, a [`Permutation`]'s images.
-pub(crate) struct Shared<'o, T> {
+/// A slice that tasks write at once, each slot by one writer, as each [`write`](Self::write)'s
+/// caller promises.
+pub(crate) struct OneWriter<'o, T> {
     ptr: *mut T,
+    len: usize,
     _out: PhantomData<&'o mut [T]>,
 }
 
-// SAFETY: each slot is written by one task (see `Slots::push` and `Permutation::scatter`).
-unsafe impl<T: Send> Sync for Shared<'_, T> {}
+// SAFETY: tasks reach the slots only through `write`, whose callers promise each slot one writer.
+unsafe impl<T: Send> Sync for OneWriter<'_, T> {}
 
-impl<'o, T> Shared<'o, T> {
+impl<'o, T> OneWriter<'o, T> {
     pub(crate) fn new(out: &'o mut [T]) -> Self {
         Self {
             ptr: out.as_mut_ptr(),
+            len: out.len(),
             _out: PhantomData,
         }
     }
@@ -332,6 +335,7 @@ impl<'o, T> Shared<'o, T> {
     /// `i` is below the slice's length, and no other task touches slot `i` meanwhile.
     #[inline(always)]
     pub(crate) unsafe fn write(&self, i: usize, value: T) {
+        debug_assert!(i < self.len, "a slot inside the slice");
         // SAFETY: as the caller promises; the slot holds a value, which the write drops.
         unsafe { *self.ptr.add(i) = value };
     }

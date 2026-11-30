@@ -8,7 +8,7 @@
 )]
 
 use super::budget::bounded_per;
-use super::disjoint::Shared;
+use super::disjoint::OneWriter;
 use super::{fold_leaves, Blocks, Chunks, Split, Threads};
 
 /// Where each chunk of an input places its entries of each bucket, from a tally of them.
@@ -99,7 +99,7 @@ impl Places {
     ) {
         assert_eq!(input.n_items(), self.len, "the tallied input");
         assert_eq!(out.len(), self.total, "an output as long as the tally");
-        let out = Shared::new(out);
+        let out = OneWriter::new(out);
         let (nb, n_chunks) = (self.n_buckets, fold_leaves(self.len, self.per));
         // Each chunk's cursors, one per bucket, from where its runs start: a copy, so a fill that
         // panics leaves the starts as they were.
@@ -134,7 +134,7 @@ impl Places {
 
 /// One chunk's runs of the output, by bucket, each filled from its first slot.
 pub struct Slots<'s, O> {
-    out: &'s Shared<'s, O>,
+    out: &'s OneWriter<'s, O>,
     /// The slot each bucket's next entry lands in.
     next: &'s mut [usize],
     /// Where each bucket's run ends, but the last bucket's run of the last chunk.
