@@ -85,7 +85,7 @@ impl Threads {
         let long = columns.iter().all(|c| c.len() == n);
         assert!(long, "a column as long as the keys");
         // Two columns carried at most: within's 3-FE panel shuffled carries two, at 160M rows and
-        // 4 threads design 0.93 → 0.55 s against gathering them (land of #56, quick runs).
+        // 12 threads design 0.636 → 0.385 s against gathering them (prototype #54).
         let (grouped, rest): (_, &[&[T]]) = match *columns {
             [] => (self.carry::<I, T, 0>(keys, n_keys, []), &[]),
             [a] => (self.carry(keys, n_keys, [a]), &[]),
@@ -96,7 +96,8 @@ impl Threads {
         (offsets, order, out)
     }
 
-    /// The grouping, each of `columns` carried in the items' entries past one pass.
+    /// The grouping, each of `columns` carried in the items' entries past one pass; its caller
+    /// checked that every index fits `I` and every column is as long as the keys.
     fn carry<I: ListedIndex, T: Copy + Default + Send + Sync, const N: usize>(
         self,
         keys: &[u32],
