@@ -23,11 +23,6 @@ const ONE_PASS_KEYS: usize = 1 << 16;
 /// in 0.21 s, against 0.23–0.27 s from 2^12 to 2^16 and 0.39 s at 2^18; at 40M rows, 2^12 to 2^16
 /// take 0.056–0.063 s.
 const RANGE_BITS: u32 = 14;
-/// Columns carried through a grouping's two passes at most, in each item's entry; more are gathered
-/// through the order after. within's 3-FE panel shuffled carries two: at 160M rows, 12 threads,
-/// design 0.636 → 0.385 s against gathering them (prototype aai-institute/inflight#54).
-const CARRIED: usize = 2;
-
 /// A permutation of `0..n`: position `k` holds its image `image[k]`, and no two positions share
 /// one. Only the grouping builds it ([`Threads::group_by_key`] and
 /// [`Threads::group_by_key_carrying`]), placing each index once; debug builds check it.
@@ -73,9 +68,9 @@ impl Threads {
     }
 
     /// [`group_by_key`](Self::group_by_key), with each of `columns` in the grouped order:
-    /// `carried[c][k] = columns[c][image[k]]`. Past one pass the first two columns ride with the
-    /// items through both passes, read in input order, instead of gathered after; in one pass, and
-    /// past two columns, they are gathered through the order.
+    /// `out[c][k] = columns[c][image[k]]`. Past one pass the first columns ride with the items
+    /// through both passes, read in input order, instead of gathered after; in one pass, and past
+    /// the columns carried, they are gathered through the order.
     ///
     /// # Panics
     /// If a key is not below `n_keys`, an index does not fit `I`, or a column is not as long as
@@ -86,13 +81,17 @@ impl Threads {
         n_keys: usize,
         columns: &[&[T]],
     ) -> (Vec<usize>, Permutation<I>, Vec<Vec<T>>) {
-        let (carried, rest) = columns.split_at(columns.len().min(CARRIED));
-        let (offsets, order, mut out) = match *carried {
-            [] => self.carry::<I, T, 0>(keys, n_keys, []),
-            [a] => self.carry(keys, n_keys, [a]),
-            [a, b] => self.carry(keys, n_keys, [a, b]),
-            _ => unreachable!("at most {CARRIED} columns carried"),
+        let n = keys.len();
+        let long = columns.iter().all(|c| c.len() == n);
+        assert!(long, "a column as long as the keys");
+        // Two columns carried at most: within's 3-FE panel shuffled carries two, at 160M rows and
+        // 4 threads design 0.93 → 0.55 s against gathering them (land of #56, quick runs).
+        let (grouped, rest): (_, &[&[T]]) = match *columns {
+            [] => (self.carry::<I, T, 0>(keys, n_keys, []), &[]),
+            [a] => (self.carry(keys, n_keys, [a]), &[]),
+            [a, b, ref rest @ ..] => (self.carry(keys, n_keys, [a, b]), rest),
         };
+        let (offsets, order, mut out) = grouped;
         out.extend(rest.iter().map(|column| order.gather(self, column)));
         (offsets, order, out)
     }
@@ -107,10 +106,6 @@ impl Threads {
         let n = keys.len();
         let fits = I::fits(n.saturating_sub(1));
         assert!(fits, "every index fits the order's index type");
-        assert!(
-            columns.iter().all(|c| c.len() == n),
-            "a column as long as the keys"
-        );
         let mut offsets = vec![0; n_keys + 1];
         offsets[n_keys] = n;
         let mut order = vec![I::from_usize(0); n];
@@ -121,8 +116,8 @@ impl Threads {
             let places = self.tally(grain, keys, by_key, &mut offsets[..n_keys], 0);
             fill(&places, keys, by_key, |i, _| I::from_usize(i), &mut order);
             let order = Permutation::placed(order.into_boxed_slice());
-            let carried = columns.map(|column| order.gather(self, column));
-            return (offsets, order, carried.into());
+            let out = columns.map(|column| order.gather(self, column));
+            return (offsets, order, out.into());
         }
         let n_ranges = n_keys.div_ceil(1 << RANGE_BITS);
         let mut range_starts = vec![n; n_ranges + 1];
@@ -133,11 +128,11 @@ impl Threads {
         let mut entries = vec![(0, I::from_usize(0), [T::default(); N]); n];
         let entry = |i, &k: &u32| (k, I::from_usize(i), columns.map(|column| column[i]));
         fill(&places, keys, by_range, entry, &mut entries);
-        let mut carried = [(); N].map(|()| vec![T::default(); n]);
+        let mut out = [(); N].map(|()| vec![T::default(); n]);
         let ranges = (
             Pieces::new(&entries[..], &range_starts),
             Pieces::new(&mut order[..], &range_starts),
-            Pieces::new(Carried::new(&mut carried, n), &range_starts),
+            Pieces::new(Carried::new(&mut out, n), &range_starts),
             Blocks::new(&mut offsets[..n_keys], 1 << RANGE_BITS),
         );
         // A range of more than a task's share of the items, as many keys hold, splits across the
@@ -171,7 +166,7 @@ impl Threads {
             });
         });
         let order = Permutation::placed(order.into_boxed_slice());
-        (offsets, order, carried.into())
+        (offsets, order, out.into())
     }
 
     /// Where each of `items`' entries goes, grouped by `key(item)` in input order: `offsets[k]`
@@ -293,13 +288,13 @@ mod tests {
 
     /// Columns carried through the grouping are the gathered ones, the offsets and order as
     /// [`Threads::group_by_key`]'s, under every budget: in one pass and in two, keys spread or
-    /// packed into one range, as many columns as are carried and one more, indices `u32` or
+    /// packed into one range, one column or three (two carried, one gathered), indices `u32` or
     /// `usize`.
     #[rstest::rstest]
     fn carried_columns_are_the_gathered_ones_under_every_budget(
         #[values(ONE_PASS_KEYS, ONE_PASS_KEYS + 1)] n_keys: usize,
         #[values(false, true)] packed: bool,
-        #[values(1, CARRIED + 1)] n_columns: usize,
+        #[values(1, 3)] n_columns: usize,
     ) {
         let n = 300_000;
         let keys: Vec<u32> = (0..n)
