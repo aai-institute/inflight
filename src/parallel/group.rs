@@ -187,6 +187,18 @@ mod tests {
     }
 
     #[test]
+    fn indices_up_to_the_types_largest_fit() {
+        let (offsets, order) = Threads::ONE.group_by_key::<u8>(&[0; 256], 1);
+        assert_eq!((offsets, order.image()[255]), (vec![0, 256], 255));
+    }
+
+    #[rstest::rstest]
+    #[should_panic(expected = "out of bounds")]
+    fn a_key_not_below_the_key_count_panics(#[values(2, ONE_PASS_KEYS + 1)] n_keys: usize) {
+        Threads::ONE.group_by_key::<u32>(&[0, n_keys as u32], n_keys);
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "each index placed once")]
     fn an_index_placed_twice_panics_in_debug() {
