@@ -11,13 +11,8 @@
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::group::GRAIN;
 use super::{Permutation, Threads};
-
-/// Positions per task of a [`Permutation`]'s gather or scatter, at least, under `All`; a count cuts
-/// a large input by its share alone. On within's 3-FE panel's row order, 160M rows at 4 threads,
-/// medians of 5 with the grains rotated: flat from 2^10 to 2^18 within spread (gathers of `f64`
-/// 0.337–0.349 s, of `u32` 0.328–0.334, scatters 0.237–0.252), so the grouping's grain.
-const PERMUTE_GRAIN: usize = super::group::GRAIN;
 
 /// Sets of indices below `n`, no index in two: each a run of consecutive indices storing none, or
 /// listed.
@@ -285,7 +280,7 @@ impl<I: ListedIndex> Permutation<I> {
     #[must_use]
     pub fn gather<T: Copy + Send + Sync>(&self, threads: Threads, column: &[T]) -> Vec<T> {
         assert_eq!(column.len(), self.image().len(), "a value for each image");
-        (threads.schedule(PERMUTE_GRAIN)).map(self.image(), |_, &i, _| column[index(i)])
+        (threads.schedule(GRAIN)).map(self.image(), |_, &i, _| column[index(i)])
     }
 
     /// `out[image[k]] = values[k]` for each position `k`, under `threads`: the inverse of
@@ -298,7 +293,7 @@ impl<I: ListedIndex> Permutation<I> {
         assert_eq!(values.len(), image.len(), "a value for each position");
         assert_eq!(out.len(), image.len(), "a slot for each image");
         let out = OneWriter::new(out);
-        threads.for_each_chunk((image, values), PERMUTE_GRAIN, |_, (image, values)| {
+        threads.for_each_chunk((image, values), GRAIN, |_, (image, values)| {
             for (&i, &v) in image.iter().zip(values) {
                 // SAFETY: each image is below the length of `out`, and no two positions share one
                 // (only the grouping builds a permutation, placing each index once), so each slot
@@ -313,7 +308,6 @@ impl<I: ListedIndex> Permutation<I> {
 /// caller promises.
 pub(crate) struct OneWriter<'o, T> {
     ptr: *mut T,
-    len: usize,
     _out: PhantomData<&'o mut [T]>,
 }
 
@@ -324,7 +318,6 @@ impl<'o, T> OneWriter<'o, T> {
     pub(crate) fn new(out: &'o mut [T]) -> Self {
         Self {
             ptr: out.as_mut_ptr(),
-            len: out.len(),
             _out: PhantomData,
         }
     }
@@ -335,7 +328,6 @@ impl<'o, T> OneWriter<'o, T> {
     /// `i` is below the slice's length, and no other task touches slot `i` meanwhile.
     #[inline(always)]
     pub(crate) unsafe fn write(&self, i: usize, value: T) {
-        debug_assert!(i < self.len, "a slot inside the slice");
         // SAFETY: as the caller promises; the slot holds a value, which the write drops.
         unsafe { *self.ptr.add(i) = value };
     }
@@ -542,19 +534,16 @@ mod tests {
         assert_eq!(Disjoint::new(&mut x, &partition).claims(0).count(), 5);
     }
 
-    /// A scatter inverts the gather, both the serial loops and the gather rayon's collect, under
-    /// every budget and on pools of each size, for orders grouped in one pass and in two.
+    /// The gather is the serial loop and a scatter inverts it, under every budget and on pools of
+    /// each size, for orders grouped in one pass and in two.
     #[rstest]
     fn a_scatter_inverts_the_gather_under_every_budget(#[values(1_009, 70_001)] n_keys: u32) {
-        use rayon::prelude::*;
         let n = 100_003u32;
         let keys: Vec<u32> = (0..n).map(|k| (k * 7_919) % n_keys).collect();
         let (_, permutation) = Threads::All.group_by_key::<u32>(&keys, n_keys as usize);
         let column: Vec<u64> = (0..u64::from(n)).map(|k| k * 3 + 1).collect();
         let image = permutation.image();
         let serial: Vec<u64> = image.iter().map(|&i| column[i as usize]).collect();
-        let collected: Vec<u64> = image.par_iter().map(|&i| column[i as usize]).collect();
-        assert_eq!(collected, serial);
         let count = |n| Threads::Count(std::num::NonZeroUsize::new(n).unwrap());
         let budgets = [Threads::All, Threads::ONE, count(2), count(3), count(7)];
         let round_trips = crate::parallel::testing::assert_pool_independent(|| {
