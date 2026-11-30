@@ -213,16 +213,19 @@ const unsafe fn claim<I, V>(ptr: *mut V, members: Members<'_, I>) -> Claim<'_, I
     }
 }
 
-/// An unsigned integer a [`Partition`] lists indices in, or a [`Permutation`] holds its images in.
-/// Sealed: a [`Disjoint`] trusts that an index converts alike every time.
-pub trait ListedIndex: sealed::Sealed + Copy {
+/// An unsigned integer indices are stored in: a [`Partition`]'s listed sets, a
+/// [`Permutation`](super::Permutation)'s images. Sealed: a [`Disjoint`] trusts that an index
+/// converts alike every time.
+pub trait ListedIndex: sealed::Sealed + Copy + Send + Sync {
     /// The index as a `u64`.
     fn to_u64(self) -> u64;
 }
 
 mod sealed {
     pub trait Sealed {
-        /// `i` as the index, which the caller checked fits.
+        /// Whether `i` fits the index.
+        fn fits(i: usize) -> bool;
+        /// `i` as the index, which [`fits`](Self::fits).
         fn from_usize(i: usize) -> Self;
     }
 }
@@ -230,6 +233,9 @@ mod sealed {
 macro_rules! index {
     ($($t:ty),*) => {$(
         impl sealed::Sealed for $t {
+            fn fits(i: usize) -> bool {
+                <$t>::try_from(i).is_ok()
+            }
             #[inline(always)]
             fn from_usize(i: usize) -> Self {
                 i as $t
@@ -250,35 +256,6 @@ index!(u8, u16, u32, u64, usize);
 #[inline]
 fn index<I: ListedIndex>(i: I) -> usize {
     i.to_u64() as usize
-}
-
-/// A permutation of `0..n`: position `k` holds its image `image[k]`, and no two positions share
-/// one. Only [`Threads::group_by_key`](super::Threads::group_by_key) builds it, placing each index
-/// once; debug builds check it.
-#[derive(Clone, Debug)]
-pub struct Permutation<I> {
-    image: Box<[I]>,
-}
-
-impl<I: ListedIndex> Permutation<I> {
-    /// `image`, whose indices were placed once each.
-    pub(crate) fn placed(image: Box<[I]>) -> Self {
-        if cfg!(debug_assertions) {
-            let n = image.len();
-            let mut seen = vec![0u64; n.div_ceil(64)];
-            let once = image
-                .iter()
-                .all(|&i| i.to_u64() < n as u64 && mark(&mut seen, index(i)..index(i) + 1).is_ok());
-            assert!(once, "each index placed once");
-        }
-        Self { image }
-    }
-
-    /// Each position's image.
-    #[must_use]
-    pub fn image(&self) -> &[I] {
-        &self.image
-    }
 }
 
 /// A slice that tasks write at once, each through the [`Claim`]s of sets [`claims`](Self::claims)
@@ -480,13 +457,6 @@ mod tests {
         });
         assert_eq!(x, [1, 1, 1, 2, 5, 4, 2, 3, 3, 0]);
         assert_eq!(Disjoint::new(&mut x, &partition).claims(0).count(), 5);
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "each index placed once")]
-    fn an_index_placed_twice_panics_in_debug() {
-        Permutation::placed(Box::new([0u32, 2, 0]));
     }
 
     #[test]

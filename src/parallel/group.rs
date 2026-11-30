@@ -1,9 +1,8 @@
 //! Items grouped by key, stable: each key's items in input order, the keys in order, returned as
 //! where each key's run starts and the order as a [`Permutation`]. Grouping places each item's index
-//! once, so the order is a permutation by construction.
+//! once, and nothing outside this module builds a `Permutation`, so it is one by construction.
 
-use super::ListedIndex;
-use super::{Blocks, Permutation, Pieces, Threads};
+use super::{Blocks, ListedIndex, Partition, Pieces, Set, Threads};
 
 /// Items per chunk of a grouping's count, at least. On within's 3-FE panel shuffled at 12 threads,
 /// a grouping's chunks are a thread's share of the rows above 2^14 rows a thread, so there it does
@@ -19,21 +18,46 @@ const ONE_PASS_KEYS: usize = 1 << 16;
 /// take 0.056–0.063 s.
 const RANGE_BITS: u32 = 14;
 
+/// A permutation of `0..n`: position `k` holds its image `image[k]`, and no two positions share
+/// one. Only [`Threads::group_by_key`] builds it, placing each index once; debug builds check it.
+#[derive(Clone, Debug)]
+pub struct Permutation<I> {
+    image: Box<[I]>,
+}
+
+impl<I: ListedIndex> Permutation<I> {
+    /// `image`, whose indices the grouping placed once each.
+    fn placed(image: Box<[I]>) -> Self {
+        if cfg!(debug_assertions) {
+            let n = image.len();
+            let once = Partition::new(n, image.clone(), [Set::Listed { len: n }]).is_ok();
+            assert!(once, "each index placed once");
+        }
+        Self { image }
+    }
+
+    /// Each position's image.
+    #[must_use]
+    pub fn image(&self) -> &[I] {
+        &self.image
+    }
+}
+
 impl Threads {
     /// The indices of `keys`' items grouped by key, stable, and where each key's run starts:
     /// key `k`'s items at `offsets[k]..offsets[k + 1]` of the order, in input order, and
-    /// `offsets[n_keys]` the item count. Up to 2^16 keys items are placed by key in one pass; past
-    /// it by ranges of 2^14 keys, then by key within each range, a range of more than a task's
-    /// share split across tasks.
+    /// `offsets[n_keys]` the item count. Few keys are placed in one pass; many by ranges of keys,
+    /// then by key within each range, each range under its task's share of the budget.
     ///
     /// # Panics
     /// If a key is not below `n_keys`, or an index does not fit `I`.
-    pub fn group_by_key<I>(self, keys: &[u32], n_keys: usize) -> (Vec<usize>, Permutation<I>)
-    where
-        I: ListedIndex + TryFrom<usize> + Send + Sync,
-    {
+    pub fn group_by_key<I: ListedIndex>(
+        self,
+        keys: &[u32],
+        n_keys: usize,
+    ) -> (Vec<usize>, Permutation<I>) {
         let n = keys.len();
-        let fits = I::try_from(n.saturating_sub(1)).is_ok();
+        let fits = I::fits(n.saturating_sub(1));
         assert!(fits, "every index fits the order's index type");
         let mut offsets = vec![0; n_keys + 1];
         offsets[n_keys] = n;
@@ -66,12 +90,13 @@ impl Threads {
             Pieces::new(&mut order[..], &range_starts),
             Blocks::new(&mut offsets[..n_keys], 1 << RANGE_BITS),
         );
-        // A range of more than a task's share of the items, as many keys hold, splits across tasks.
-        let share = n.div_ceil(self.tasks());
+        // A range of more than a task's share of the items, as many keys hold, splits across the
+        // threads its task leaves it: all of them under `All`.
+        let (share, within) = (n.div_ceil(self.tasks()), self.within_task(self.tasks()));
         self.for_each_item(ranges, |r, (pairs, order, (first, offsets))| {
             let by_key = |&(k, _): &(u32, I)| k as usize - first;
             let index = |_, &(_, i): &(u32, I)| i;
-            self.place_by_key(share, pairs, by_key, index, order, offsets, range_starts[r]);
+            within.place_by_key(share, pairs, by_key, index, order, offsets, range_starts[r]);
         });
         (offsets, Permutation::placed(order.into_boxed_slice()))
     }
@@ -109,14 +134,16 @@ impl Threads {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::parallel::testing::in_pool;
+    use std::num::NonZeroUsize;
 
-    /// A stable sort by key on pools of each size: placed by key at once up to [`ONE_PASS_KEYS`]
-    /// and past it by range then key, keys spread or packed into one range, indices `u32` or
-    /// `usize`.
+    use super::*;
+    use crate::parallel::testing::assert_pool_independent;
+
+    /// A stable sort by key under every budget and on pools of each size: placed by key at once up
+    /// to [`ONE_PASS_KEYS`] and past it by range then key, keys spread or packed into one range,
+    /// indices `u32` or `usize`.
     #[rstest::rstest]
-    fn items_grouped_by_key_are_a_stable_sort_on_any_pool(
+    fn items_grouped_by_key_are_a_stable_sort_under_every_budget(
         #[values(ONE_PASS_KEYS, ONE_PASS_KEYS + 1)] n_keys: usize,
         #[values(false, true)] packed: bool,
     ) {
@@ -132,19 +159,21 @@ mod tests {
         let mut counted = vec![0; n_keys + 1];
         keys.iter().for_each(|&k| counted[k as usize + 1] += 1);
         (1..=n_keys).for_each(|k| counted[k] += counted[k - 1]);
-        for pool in [1, 2, 3, 8] {
-            let (offsets, wide) =
-                in_pool(pool, || Threads::All.group_by_key::<usize>(&keys, n_keys));
-            assert_eq!(*wide.image(), *sorted, "{pool} threads");
-            assert_eq!(offsets, counted, "{pool} threads");
-            let (narrow_offsets, narrow) =
-                in_pool(pool, || Threads::All.group_by_key::<u32>(&keys, n_keys));
-            assert_eq!(narrow_offsets, offsets);
-            assert!(narrow
-                .image()
-                .iter()
-                .zip(&sorted)
-                .all(|(&i, &s)| i as usize == s));
+        let count = |n| Threads::Count(NonZeroUsize::new(n).unwrap());
+        let budgets = [Threads::All, Threads::ONE, count(2), count(3), count(7)];
+        let grouped = assert_pool_independent(|| {
+            budgets.map(|threads| {
+                let (offsets, wide) = threads.group_by_key::<usize>(&keys, n_keys);
+                let (narrow_offsets, narrow) = threads.group_by_key::<u32>(&keys, n_keys);
+                assert_eq!(narrow_offsets, offsets);
+                let narrow: Vec<usize> = narrow.image().iter().map(|&i| i as usize).collect();
+                assert_eq!(narrow, *wide.image());
+                (offsets, narrow)
+            })
+        });
+        for (threads, (offsets, order)) in budgets.iter().zip(grouped) {
+            assert_eq!(order, sorted, "{threads:?}");
+            assert_eq!(offsets, counted, "{threads:?}");
         }
     }
 
@@ -152,5 +181,12 @@ mod tests {
     #[should_panic(expected = "every index fits the order's index type")]
     fn an_index_past_the_type_panics() {
         Threads::ONE.group_by_key::<u8>(&[0; 257], 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "each index placed once")]
+    fn an_index_placed_twice_panics_in_debug() {
+        Permutation::placed(Box::new([0u32, 2, 0]));
     }
 }

@@ -18,8 +18,9 @@ pub mod testing;
 
 pub use budget::{Schedule, Threads};
 pub use disjoint::{
-    Claim, Disjoint, ListedIndex, Members, Partition, PartitionError, Permutation, Scattered, Set,
+    Claim, Disjoint, ListedIndex, Members, Partition, PartitionError, Scattered, Set,
 };
+pub use group::Permutation;
 pub use isolated::isolated;
 pub use places::{Places, Slots};
 pub use split::{fold_leaves, par_split, Accumulators, Blocks, Chunks, Pieces, Split};
