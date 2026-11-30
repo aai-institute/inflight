@@ -84,9 +84,8 @@ impl Threads {
         let n = keys.len();
         let long = columns.iter().all(|c| c.len() == n);
         assert!(long, "a column as long as the keys");
-        // Two columns carried at most: within's 3-FE panel shuffled carries two. Prototype #54's
-        // carrying, written straight to its outputs, took design 0.636 → 0.385 s against gathering
-        // them, at 160M rows and 12 threads.
+        // Two columns carried at most: within's 3-FE panel shuffled carries two, and carrying them
+        // took its design 0.94 → 0.59 s against gathering them, at 160M rows and 4 threads.
         let (grouped, rest): (_, &[&[T]]) = match *columns {
             [] => (self.carry::<I, T, 0>(keys, n_keys, []), &[]),
             [a] => (self.carry(keys, n_keys, [a]), &[]),
