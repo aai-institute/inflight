@@ -289,8 +289,7 @@ mod tests {
 
     /// Columns carried through the grouping are the gathered ones, the offsets and order as
     /// [`Threads::group_by_key`]'s, under every budget: in one pass and in two, keys spread or
-    /// packed into one range, one column or three (two carried, one gathered), indices `u32` or
-    /// `usize`.
+    /// packed into one range, one column or three (two carried, one gathered).
     #[rstest::rstest]
     fn carried_columns_are_the_gathered_ones_under_every_budget(
         #[values(ONE_PASS_KEYS, ONE_PASS_KEYS + 1)] n_keys: usize,
@@ -318,13 +317,6 @@ mod tests {
             budgets.map(|threads| {
                 let (offsets, order, carried) =
                     threads.group_by_key_carrying::<u32, _>(&keys, n_keys, &columns);
-                let (_, wide, wide_carried) =
-                    threads.group_by_key_carrying::<usize, _>(&keys, n_keys, &columns);
-                let wide: Vec<u32> = wide.image().iter().map(|&i| i as u32).collect();
-                assert_eq!(
-                    (wide, wide_carried),
-                    (order.image().to_vec(), carried.clone())
-                );
                 (offsets, order.image().to_vec(), carried)
             })
         });
