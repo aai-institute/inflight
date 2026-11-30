@@ -886,8 +886,9 @@ mod tests {
             })
         });
         assert_eq!(result, Err(0));
-        // Each task stops after the item it is on; under `All`, a loop whose tasks ran on to their
-        // part's end failed this 3 of 3 runs.
+        // Each task stops after the item it is on. Under `All`, a loop whose tasks ran on to their
+        // part's end failed this in 5 of 6 runs: only when another task took a part before item 0
+        // failed.
         assert!(started.into_inner() < 100, "{budget:?} kept starting items");
     }
 
