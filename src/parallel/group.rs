@@ -5,11 +5,11 @@
 use super::disjoint::mark_listed;
 use super::{Blocks, ListedIndex, Pieces, Threads};
 
-/// Items per chunk of a grouping's count, and positions per task of a [`Permutation`]'s gather or
-/// scatter, at least, under `All`; a count cuts a large input by its share alone. On within's 3-FE
-/// panel shuffled at 12 threads, a grouping's chunks are a thread's share of the rows above 2^14
-/// rows a thread, so there it does not move the cut. On the panel's row order, 160M rows at 4
-/// threads, medians of 5 with the grains rotated, a gather or scatter is flat from 2^10 to 2^18
+/// Items per chunk of a grouping's count, at least, and positions per task of a [`Permutation`]'s
+/// gather or scatter under `All` (a count cuts those by its share). A count's chunks are also at
+/// most one a task, so on within's 3-FE panel shuffled at 12 threads, a thread's share of the rows
+/// above 2^14 rows a thread, the grain does not move them. On the panel's row order, 160M rows at
+/// 4 threads, medians of 5 with the grains rotated, a gather or scatter is flat from 2^10 to 2^18
 /// within spread (gathers of `f64` 0.337–0.349 s, of `u32` 0.328–0.334, scatters 0.237–0.252).
 pub(super) const GRAIN: usize = 1 << 14;
 /// Keys up to which items are placed by key in one pass. On 40M rows at 12 threads, one pass beats
