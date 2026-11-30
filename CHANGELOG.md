@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Threads::try_for_each_item` runs every item before one that fails, and returns the error of the earliest that failed: where whether an item fails depends on the item alone, the error a serial loop returns, at any thread count.
 - **Breaking:** `testing::assert_pool_independent` returns the one-thread value, so a caller checks it further without another run; a test that ends with the call needs a semicolon.
 
 ## [0.4.0] - 2026-11-28
