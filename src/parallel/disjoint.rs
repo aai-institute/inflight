@@ -245,6 +245,7 @@ macro_rules! index {
             }
             #[inline(always)]
             fn from_usize(i: usize) -> Self {
+                debug_assert!(Self::fits(i), "an index that fits");
                 i as $t
             }
         }
