@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
 ### Added
 
 - `Threads::group_by_key`: indices grouped by a `u32` key, stable, as where each key's run starts and a `Permutation`, which only the grouping builds, so no two positions share an image.
@@ -78,7 +80,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/aai-institute/inflight/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/aai-institute/inflight/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/aai-institute/inflight/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/aai-institute/inflight/compare/v0.2.0...v0.3.0
