@@ -90,6 +90,11 @@ pub struct Schedule {
 
 impl Schedule {
     /// `f` of each item and its position, in item order, each under the budget its task leaves it.
+    ///
+    /// Items that are a load and a store, over slices, run faster in
+    /// [`for_each_chunk`](Threads::for_each_chunk), whose loop over a chunk is the caller's own: a
+    /// gather of 160M `f64` through a grouped panel's row order, at 4 threads, takes 0.14 s in
+    /// chunks ([`Permutation::gather`](super::Permutation::gather)) against 0.16 s here.
     pub fn map<X: Send, R: Send, P>(
         &self,
         items: P,
@@ -99,7 +104,7 @@ impl Schedule {
         P: IntoParallelIterator<Item = X> + IntoIterator<Item = X>,
         <P as IntoParallelIterator>::Iter: IndexedParallelIterator,
     {
-        self.map_init(|| (), items, |(), k, x, threads| f(k, x, threads))
+        self.map_init(|| (), items, move |(), k, x, threads| f(k, x, threads))
     }
 
     /// As [`map`](Self::map), each task reusing one `init()` across its items.
@@ -128,10 +133,16 @@ impl Schedule {
         };
         // Exactly sized: collect's reserve rounds a few items up to 4.
         let mut out = Vec::with_capacity(count);
+        // Each task's state carries `&f`: an op capturing `&f` reloads it on every item, and one
+        // owning `f` would ask `Send` of it. The op moves the budget in, and `map` its `f` into
+        // its wrapper, for the same load.
         items
             .enumerate()
             .with_min_len(per_task)
-            .map_init(&init, |s, (k, x)| f(s, k, x, within_task))
+            .map_init(
+                || (&f, init()),
+                move |(f, s), (k, x)| f(s, k, x, within_task),
+            )
             .collect_into_vec(&mut out);
         out
     }

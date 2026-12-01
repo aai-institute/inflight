@@ -289,9 +289,8 @@ impl<I: ListedIndex> Permutation<I> {
         let image = self.image();
         let n = image.len();
         assert_eq!(column.len(), n, "a value for each image");
-        // Written in chunks into the output's spare capacity, not collected: on within's 3-FE panel
-        // order, 160M `f64` at 4 threads, 0.27 s against 0.40 s through `Schedule::map`, one
-        // session.
+        // Written in chunks into the output's spare capacity, not into default slots: on 160M `f64`
+        // at 4 threads, 0.14 s against 0.15 s.
         let mut out = Vec::with_capacity(n);
         threads.for_each_chunk(
             (image, &mut out.spare_capacity_mut()[..n]),
