@@ -3,7 +3,7 @@
 //! the grouped order. Grouping places each item's index once, and nothing outside this module
 //! builds a `Permutation`, so it is one by construction.
 
-use super::disjoint::{mark_listed, Token};
+use super::disjoint::{mark_listed, sealed::Token};
 use super::{Blocks, ListedIndex, Pieces, Places, Split, Threads};
 
 /// Items per chunk of a grouping's count, at least, and positions per task of a [`Permutation`]'s
@@ -115,13 +115,8 @@ impl Threads {
             // A chunk of at least as many items as keys holds its row of counts in 8 B/obs at most.
             let grain = GRAIN.max(n_keys);
             let places = self.tally(grain, keys, by_key, &mut offsets[..n_keys], 0);
-            fill(
-                &places,
-                keys,
-                by_key,
-                |i, _| I::from_usize(i, Token),
-                &mut order,
-            );
+            let index = |i, _: &u32| I::from_usize(i, Token);
+            fill(&places, keys, by_key, index, &mut order);
             let order = Permutation::placed(order.into_boxed_slice());
             let out = columns.map(|column| order.gather(self, column));
             return (offsets, order, out.into());
