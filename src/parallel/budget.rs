@@ -90,16 +90,20 @@ pub struct Schedule {
 
 impl Schedule {
     /// `f` of each item and its position, in item order, each under the budget its task leaves it.
+    ///
+    /// Items that are a load and a store, over slices, run faster in
+    /// [`for_each_chunk`](Threads::for_each_chunk), which writes in place where this collects: a
+    /// 160M `f64` gather at 4 threads takes 0.14 s there against 0.165 s here.
     pub fn map<X: Send, R: Send, P>(
         &self,
         items: P,
-        f: impl Fn(usize, X, Threads) -> R + Sync,
+        f: impl Fn(usize, X, Threads) -> R + Sync + Send,
     ) -> Vec<R>
     where
         P: IntoParallelIterator<Item = X> + IntoIterator<Item = X>,
         <P as IntoParallelIterator>::Iter: IndexedParallelIterator,
     {
-        self.map_init(|| (), items, |(), k, x, threads| f(k, x, threads))
+        self.map_init(|| (), items, move |(), k, x, threads| f(k, x, threads))
     }
 
     /// As [`map`](Self::map), each task reusing one `init()` across its items.
@@ -107,7 +111,7 @@ impl Schedule {
         &self,
         init: impl Fn() -> S + Sync + Send,
         items: P,
-        f: impl Fn(&mut S, usize, X, Threads) -> R + Sync,
+        f: impl Fn(&mut S, usize, X, Threads) -> R + Sync + Send,
     ) -> Vec<R>
     where
         P: IntoParallelIterator<Item = X> + IntoIterator<Item = X>,
@@ -128,10 +132,13 @@ impl Schedule {
         };
         // Exactly sized: collect's reserve rounds a few items up to 4.
         let mut out = Vec::with_capacity(count);
+        // `f` moved in, here and in `map`: a closure holding the next by reference costs a load on
+        // every item, which the output's stores keep from being hoisted (a 160M `f64` gather at 4
+        // threads, 0.20 s by reference against 0.165 s by move).
         items
             .enumerate()
             .with_min_len(per_task)
-            .map_init(&init, |s, (k, x)| f(s, k, x, within_task))
+            .map_init(&init, move |s, (k, x)| f(s, k, x, within_task))
             .collect_into_vec(&mut out);
         out
     }
