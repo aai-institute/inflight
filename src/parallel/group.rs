@@ -3,7 +3,7 @@
 //! the grouped order. Grouping places each item's index once, and nothing outside this module
 //! builds a `Permutation`, so it is one by construction.
 
-use super::disjoint::{mark_listed, sealed::Token};
+use super::disjoint::{mark_listed, Token};
 use super::{Blocks, ListedIndex, Pieces, Places, Split, Threads};
 
 /// Items per chunk of a grouping's count, at least, and positions per task of a [`Permutation`]'s

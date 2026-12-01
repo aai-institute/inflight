@@ -236,9 +236,9 @@ pub trait ListedIndex: sealed::Sealed + Copy + Send + Sync {
     fn to_u64(self) -> u64;
 }
 
-pub(super) mod sealed {
-    /// Only this crate can name it, so only it converts; the grouping checks that every index
-    /// fits first.
+mod sealed {
+    /// Only `parallel` can name it, so no other crate converts in safe code; the grouping checks
+    /// that every index fits first.
     pub struct Token;
 
     pub trait Sealed {
@@ -248,6 +248,8 @@ pub(super) mod sealed {
         fn from_usize(i: usize, _: Token) -> Self;
     }
 }
+
+pub(super) use sealed::Token;
 
 macro_rules! index {
     ($($t:ty),*) => {$(
