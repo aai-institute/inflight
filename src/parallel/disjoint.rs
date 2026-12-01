@@ -237,13 +237,20 @@ pub trait ListedIndex: sealed::Sealed + Copy + Send + Sync {
 }
 
 mod sealed {
+    /// Held by this crate alone, which checks that an index [`fits`](Sealed::fits) before it
+    /// converts one: other crates reach [`Sealed`]'s methods through a `ListedIndex` bound, but
+    /// cannot name this.
+    pub struct Token;
+
     pub trait Sealed {
         /// Whether `i` fits the index.
         fn fits(i: usize) -> bool;
         /// `i` as the index, which [`fits`](Self::fits).
-        fn from_usize(i: usize) -> Self;
+        fn from_usize(i: usize, _: Token) -> Self;
     }
 }
+
+pub(super) use sealed::Token;
 
 macro_rules! index {
     ($($t:ty),*) => {$(
@@ -252,8 +259,7 @@ macro_rules! index {
                 <$t>::try_from(i).is_ok()
             }
             #[inline(always)]
-            fn from_usize(i: usize) -> Self {
-                debug_assert!(Self::fits(i), "an index that fits");
+            fn from_usize(i: usize, _: sealed::Token) -> Self {
                 i as $t
             }
         }

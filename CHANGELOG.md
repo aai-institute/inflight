@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** other crates can no longer convert a `usize` into a `ListedIndex` through the bound (`I::from_usize(i)`), which in release builds truncated an index that did not fit, as an `as` cast does; only inflight converts, after checking every index fits. Convert to a concrete index type with `TryFrom`.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
