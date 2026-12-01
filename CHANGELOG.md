@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** safe code in other crates can no longer call `I::from_usize` through a `ListedIndex` bound; convert to a concrete index type with `TryFrom`.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

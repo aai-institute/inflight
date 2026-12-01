@@ -3,7 +3,7 @@
 //! the grouped order. Grouping places each item's index once, and nothing outside this module
 //! builds a `Permutation`, so it is one by construction.
 
-use super::disjoint::mark_listed;
+use super::disjoint::{mark_listed, Token};
 use super::{Blocks, ListedIndex, Pieces, Places, Split, Threads};
 
 /// Items per chunk of a grouping's count, at least, and positions per task of a [`Permutation`]'s
@@ -109,13 +109,14 @@ impl Threads {
         assert!(fits, "every index fits the order's index type");
         let mut offsets = vec![0; n_keys + 1];
         offsets[n_keys] = n;
-        let mut order = vec![I::from_usize(0); n];
+        let mut order = vec![I::from_usize(0, Token); n];
         if n_keys <= ONE_PASS_KEYS {
             let by_key = |&k: &u32| k as usize;
             // A chunk of at least as many items as keys holds its row of counts in 8 B/obs at most.
             let grain = GRAIN.max(n_keys);
             let places = self.tally(grain, keys, by_key, &mut offsets[..n_keys], 0);
-            fill(&places, keys, by_key, |i, _| I::from_usize(i), &mut order);
+            let index = |i, _: &u32| I::from_usize(i, Token);
+            fill(&places, keys, by_key, index, &mut order);
             let order = Permutation::placed(order.into_boxed_slice());
             let out = columns.map(|column| order.gather(self, column));
             return (offsets, order, out.into());
@@ -126,8 +127,8 @@ impl Threads {
         let starts = &mut range_starts[..n_ranges];
         let places = self.tally(GRAIN, keys, by_range, starts, 0);
         // Each item's key, index and carried values, placed by range in one pass.
-        let mut entries = vec![(0, I::from_usize(0), [T::default(); N]); n];
-        let entry = |i, &k: &u32| (k, I::from_usize(i), columns.map(|column| column[i]));
+        let mut entries = vec![(0, I::from_usize(0, Token), [T::default(); N]); n];
+        let entry = |i, &k: &u32| (k, I::from_usize(i, Token), columns.map(|column| column[i]));
         fill(&places, keys, by_range, entry, &mut entries);
         let mut out = [(); N].map(|()| vec![T::default(); n]);
         let ranges = (
@@ -148,7 +149,7 @@ impl Threads {
             }
             // Each entry's index and values placed once, packed, then split into their outputs:
             // one read of the range's entries, whatever the columns.
-            let mut packed = vec![(I::from_usize(0), [T::default(); N]); entries.len()];
+            let mut packed = vec![(I::from_usize(0, Token), [T::default(); N]); entries.len()];
             fill(
                 &places,
                 entries,
