@@ -92,7 +92,9 @@ impl Schedule {
     /// `f` of each item and its position, in item order, each under the budget its task leaves it.
     ///
     /// Items that are a load and a store, over slices, run faster in
-    /// [`for_each_chunk`](Threads::for_each_chunk), whose loop over a chunk is the caller's own.
+    /// [`for_each_chunk`](Threads::for_each_chunk), whose loop over a chunk is the caller's own: a
+    /// gather of 160M `f64` through a grouped panel's row order, at 4 threads, takes 0.14 s in
+    /// chunks ([`Permutation::gather`](super::Permutation::gather)) against 0.16 s here.
     pub fn map<X: Send, R: Send, P>(
         &self,
         items: P,
@@ -131,10 +133,9 @@ impl Schedule {
         };
         // Exactly sized: collect's reserve rounds a few items up to 4.
         let mut out = Vec::with_capacity(count);
-        // Rayon's op reaches `f` through each task's state, not through a capture: an op holding
-        // `f` by reference reloads it on every item, as the output's stores keep the load from
-        // being hoisted, and an op owning `f` would ask `Send` of it. `map` moves its `f` into its
-        // wrapper for the same load.
+        // Each task's state carries `&f`: an op capturing `&f` reloads it on every item, and one
+        // owning `f` would ask `Send` of it. The op moves the budget in, and `map` its `f` into
+        // its wrapper, for the same load.
         items
             .enumerate()
             .with_min_len(per_task)

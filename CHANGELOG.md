@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking:** safe code in other crates can no longer call `I::from_usize` through a `ListedIndex` bound; convert to a concrete index type with `TryFrom`.
-- `Schedule::map` and `Schedule::map_init` reach `f` without a load through a reference on every item, so a light item, such as a gather's load and store, runs at the speed of rayon's own `collect`.
+- `Schedule::map` and `Schedule::map_init` reach `f` without a load through a reference on every item.
 
 ## [0.5.0] - 2026-12-01
 
