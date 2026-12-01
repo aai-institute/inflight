@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Threads::group_by_key`: indices grouped by a `u32` key, stable, as where each key's run starts and a `Permutation`, which only the grouping builds, so no two positions share an image.
+
 ### Changed
 
 - `Threads::try_for_each_item` runs every item before one that fails, and returns the error of the earliest that failed: where whether an item fails depends on the item alone, the error a serial loop returns, at any thread count.

@@ -89,18 +89,25 @@ impl<I: ListedIndex> Partition<I> {
         for k in 0..partition.len() {
             match partition.members(k) {
                 Members::Run { start, len } => mark(&mut seen, start..start + len)?,
-                Members::Listed(listed) => {
-                    listed
-                        .iter()
-                        .try_for_each(|&i| match i.to_u64() < n as u64 {
-                            true => mark(&mut seen, index(i)..index(i) + 1),
-                            false => Err(PartitionError::OutOfBounds),
-                        })?;
-                }
+                Members::Listed(listed) => mark_listed(&mut seen, n, listed)?,
             }
         }
         Ok(partition)
     }
+}
+
+/// Marks each of `listed` in `seen`, each below `n`.
+pub(super) fn mark_listed<I: ListedIndex>(
+    seen: &mut [u64],
+    n: usize,
+    listed: &[I],
+) -> Result<(), PartitionError> {
+    listed
+        .iter()
+        .try_for_each(|&i| match i.to_u64() < n as u64 {
+            true => mark(seen, index(i)..index(i) + 1),
+            false => Err(PartitionError::OutOfBounds),
+        })
 }
 
 /// Marks `run` in `seen`, one bit per index, a word at a time; an index marked already is in two
@@ -213,20 +220,35 @@ const unsafe fn claim<I, V>(ptr: *mut V, members: Members<'_, I>) -> Claim<'_, I
     }
 }
 
-/// An unsigned integer a [`Partition`] lists indices in. Sealed: a [`Disjoint`] trusts that an
-/// index converts alike every time.
-pub trait ListedIndex: sealed::Sealed + Copy {
+/// An unsigned integer indices are stored in: a [`Partition`]'s listed sets, a
+/// [`Permutation`](super::Permutation)'s images. Sealed: a [`Disjoint`] trusts that an index
+/// converts alike every time.
+pub trait ListedIndex: sealed::Sealed + Copy + Send + Sync {
     /// The index as a `u64`.
     fn to_u64(self) -> u64;
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Whether `i` fits the index.
+        fn fits(i: usize) -> bool;
+        /// `i` as the index, which [`fits`](Self::fits).
+        fn from_usize(i: usize) -> Self;
+    }
 }
 
 macro_rules! index {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            fn fits(i: usize) -> bool {
+                <$t>::try_from(i).is_ok()
+            }
+            #[inline(always)]
+            fn from_usize(i: usize) -> Self {
+                debug_assert!(Self::fits(i), "an index that fits");
+                i as $t
+            }
+        }
         impl ListedIndex for $t {
             #[inline(always)]
             fn to_u64(self) -> u64 {
