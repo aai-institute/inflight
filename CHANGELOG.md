@@ -7,10 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Interrupt`, what may interrupt a call at its safe points: `Flag`, `Deadline`, `()` and pairs (#10).
+- `Listen`, what hears a call and can never interrupt it, and `Control`, the two handed to a call together; `Control::default()` does neither (#10).
+- `Timings` (the time spent per scope name), `Collect` (the events a closure picks) and `Rule` (a listener that interrupts on an event it decides on, passed as both halves of a `Control`) (#10).
+- `Reports::name`, each scope's name, which `Closed::name` carries to a listener (#10).
+
 ### Changed
 
+- **Breaking:** `Observer` is split into `Interrupt` and `Listen`; an instrumented call takes a `Control<'_, S>` in place of `&dyn Observer<S>`, and `Limits` is an `Interrupt`, `ProgressCallback` a `Listen`; the Python exceptions an interruption raises say "interrupted" where they said "stopped" (#10).
+- **Breaking:** `run`, `try_run` and `run_fallible` take the call's root scope, so every call is named and its root is opened through `Listen::open` like any other scope (#10).
+- **Breaking:** `Scope::nest` takes only the inner call's body and hands it a `Control`; the inner call's root, read through `Within`, is the scope it opens in the outer tree, so one nest may run several inner calls. `Scope::within_as` takes the inner root in place of an outer scope (#10).
+- An error that carries an interruption ends the call as `Outcome::Interrupted` with that reason, under `try_run`, `run` and `run_fallible` alike, and its root closes `Ended::Interrupted`: an inner call's own interruption carried out with `?` included, which `try_run` returned as an error (#10).
+- **Breaking:** renamed for an end imposed from outside, so a solver's own *stop* keeps its name: `Stop` is `Interruption`, `Outcome::Stopped` is `Outcome::Interrupted`, `Ended::Stopped` is `Ended::Interrupted`, `Stopping` is `Interrupting` with `interruption()`, and `Interrupted<E>` is `Halt<E>` with `Halt::Interruption` (#10).
 - **Breaking:** safe code in other crates can no longer call `I::from_usize` through a `ListedIndex` bound; convert to a concrete index type with `TryFrom`.
 - `Schedule::map` and `Schedule::map_init` reach `f` without a load through a reference on every item.
+
+### Removed
+
+- **Breaking:** `Scope::under`: a numerical stop rule belongs to the solver, and a caller's rule interrupts the whole call through `Rule` (#10).
+- **Breaking:** `Reports` for `Infallible`: a call needs a root to be named; a check-only library names its one scope (#10).
+- **Breaking:** the inherent `Flag::check` and `Deadline::check`; `Interrupt::check` replaces them (#10).
+- **Breaking:** `Nest`: `Scope::nest` hands its body a `Control` (#10).
 
 ## [0.5.0] - 2026-12-01
 
