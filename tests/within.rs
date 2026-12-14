@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use inflight::{run, Outcome, Reports, Scope, Stop, Within};
+use inflight::{run, Control, Flag, Interruption, Outcome, Reports, Scope, Within};
 mod common;
 use common::{Message, Recorder};
 
@@ -8,32 +8,34 @@ use common::{Message, Recorder};
 struct Solve;
 impl Reports for Solve {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        "solve"
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sweep;
 impl Reports for Sweep {
     type Event = f64;
+    fn name(&self) -> &'static str {
+        "sweep"
+    }
 }
 
-fn solve(observer: &dyn inflight::Observer<Solve>) -> Outcome<u64> {
-    run(observer, |call| {
-        call.within(Solve, |solve| {
-            (0..4).try_for_each(|k| {
-                solve.event(|| k);
-                solve.check()
-            })?;
-            Ok(4)
-        })
+fn solve(control: Control<'_, Solve>) -> Outcome<u64> {
+    run(control, Solve, |solve| {
+        (0..4).try_for_each(|k| {
+            solve.event(|| k);
+            solve.check()
+        })?;
+        Ok(4)
     })
 }
 
-fn sweep(observer: &dyn inflight::Observer<Sweep>) -> Outcome<()> {
-    run(observer, |call| {
-        call.within(Sweep, |sweep| {
-            sweep.event(|| 0.5);
-            sweep.check()
-        })
+fn sweep(control: Control<'_, Sweep>) -> Outcome<()> {
+    run(control, Sweep, |sweep| {
+        sweep.event(|| 0.5);
+        sweep.check()
     })
 }
 
@@ -45,6 +47,12 @@ enum Counted {
 }
 impl Reports for Counted {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Phase => "phase",
+            Self::Solve => "solve",
+        }
+    }
 }
 impl Within<Solve> for Counted {
     fn scope(_: &Solve) -> Self {
@@ -58,12 +66,13 @@ impl Within<Solve> for Counted {
 #[test]
 fn a_nest_maps_and_drops_events_of_a_primitive_type() {
     let (recorder, outbox) = Recorder::<Counted>::new();
-    let outcome = run(&recorder, |call: &Scope<'_, Counted>| {
-        call.nest(Counted::Phase, |n| solve(n).into_result())
-    });
+    let outcome = run(
+        Control::new(&(), &recorder),
+        Counted::Phase,
+        |call: &Scope<'_, Counted>| call.nest(|n| solve(n).into_result()),
+    );
     assert_eq!(outcome, Outcome::Completed(4));
-    let record = outbox.record();
-    let (_, phase) = &record.children[0];
+    let phase = outbox.record();
     let (scope, solve) = &phase.children[0];
     assert_eq!((*scope, &solve.events[..]), (Counted::Solve, &[0, 20][..]));
 }
@@ -73,6 +82,9 @@ fn a_nest_maps_and_drops_events_of_a_primitive_type() {
 struct Said(String);
 impl Reports for Said {
     type Event = String;
+    fn name(&self) -> &'static str {
+        "said"
+    }
 }
 impl<S: Reports + Debug> Within<S> for Said
 where
@@ -89,51 +101,52 @@ where
 #[test]
 fn one_forward_hears_two_vocabularies_with_distinct_ids() {
     let (forward, outbox) = Recorder::<Said>::new();
-    solve(&forward).completed().expect("never stops");
-    sweep(&forward).completed().expect("never stops");
+    solve(Control::new(&(), &forward))
+        .completed()
+        .expect("never interrupted");
+    sweep(Control::new(&(), &forward))
+        .completed()
+        .expect("never interrupted");
     let mut opened = Vec::new();
     outbox
         .drain(|message| {
             if let Message::Opened { id, scope, .. } = message {
                 opened.push((id, scope.0));
             }
-            Ok::<_, Stop>(())
+            Ok::<_, Interruption>(())
         })
         .unwrap();
     assert_eq!(opened, [(1, "Solve".into()), (2, "Sweep".into())]);
 }
 
-fn counted(scope: &Scope<'_, Solve>, flag: &inflight::Flag) -> Result<u64, Stop> {
-    scope.within(Solve, |solve| {
-        for k in 0..4 {
-            solve.event(|| k);
-            if k == 2 {
-                flag.raise(Stop::Requested);
-            }
-            solve.check()?;
+fn counted(solve: &Scope<'_, Solve>, flag: &Flag) -> Result<u64, Interruption> {
+    for k in 0..4 {
+        solve.event(|| k);
+        if k == 2 {
+            flag.raise(Interruption::Requested);
         }
-        Ok(4)
-    })
+        solve.check()?;
+    }
+    Ok(4)
 }
 
 #[test]
 fn a_part_in_another_vocabulary_is_one_call() {
     let (recorder, outbox) = Recorder::<Counted>::new();
-    let flag = inflight::Flag::new();
-    let outcome = run(&(&recorder, &flag), |call: &Scope<'_, Counted>| {
-        call.within_as(Counted::Phase, |phase: &Scope<'_, Solve>| {
-            counted(phase, &flag)
-        })
-    });
+    let flag = Flag::new();
+    let outcome = run(
+        Control::new(&flag, &recorder),
+        Counted::Phase,
+        |call: &Scope<'_, Counted>| call.within_as(Solve, |solve| counted(solve, &flag)),
+    );
     assert_eq!(
         outcome,
-        Outcome::Stopped {
-            reason: Stop::Requested,
+        Outcome::Interrupted {
+            reason: Interruption::Requested,
             residue: ()
         }
     );
-    let record = outbox.record();
-    let (_, phase) = &record.children[0];
+    let phase = outbox.record();
     let (scope, solve) = &phase.children[0];
     assert_eq!((*scope, &solve.events[..]), (Counted::Solve, &[0, 20][..]));
 }

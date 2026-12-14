@@ -1,11 +1,10 @@
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use inflight::{
-    hear, run, try_run, Closed, Deadline, Flag, Observer, Opened, Outcome, Progress, Reports, Stop,
-    Stopping, Within,
+    hear, run, try_run, Closed, Collect, Control, Deadline, Flag, Interrupt, Interrupting,
+    Interruption, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
 };
 mod common;
 use common::{Recorded, Recorder};
@@ -14,6 +13,7 @@ use common::{Recorded, Recorder};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SolveScope {
+    Solve,
     Sweep { block: usize },
     Smoothing(SmoothScope),
 }
@@ -26,6 +26,13 @@ pub enum SolveEvent {
 
 impl Reports for SolveScope {
     type Event = SolveEvent;
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Solve => "solve",
+            Self::Sweep { .. } => "sweep",
+            Self::Smoothing(inner) => inner.name(),
+        }
+    }
 }
 
 // ---- instrumenting: errors
@@ -33,19 +40,19 @@ impl Reports for SolveScope {
 #[derive(Debug, PartialEq)]
 pub enum SolveError {
     Singular { block: usize },
-    Stopped(Stop),
+    Interrupted(Interruption),
 }
 
-impl From<Stop> for SolveError {
-    fn from(stop: Stop) -> Self {
-        Self::Stopped(stop)
+impl From<Interruption> for SolveError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
 
-impl Stopping for SolveError {
-    fn stop(&self) -> Option<Stop> {
+impl Interrupting for SolveError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(stop) => Some(*stop),
+            Self::Interrupted(reason) => Some(*reason),
             Self::Singular { .. } => None,
         }
     }
@@ -63,17 +70,18 @@ pub enum SmoothEvent {
 }
 impl Reports for SmoothScope {
     type Event = SmoothEvent;
+    fn name(&self) -> &'static str {
+        "smoothing pass"
+    }
 }
 
-pub fn smooth(x: &mut [f64], observer: &dyn Observer<SmoothScope>) -> Outcome<()> {
-    run(observer, |call| {
-        call.within(SmoothScope::Pass, |pass| {
-            for v in x.iter_mut() {
-                *v *= 0.5;
-            }
-            pass.event(|| SmoothEvent::Swept);
-            pass.check()
-        })
+pub fn smooth(x: &mut [f64], control: Control<'_, SmoothScope>) -> Outcome<()> {
+    run(control, SmoothScope::Pass, |pass| {
+        for v in x.iter_mut() {
+            *v *= 0.5;
+        }
+        pass.event(|| SmoothEvent::Swept);
+        pass.check()
     })
 }
 
@@ -90,9 +98,9 @@ impl Within<SmoothScope> for SolveScope {
 
 pub fn solve(
     blocks: &mut [Vec<f64>],
-    observer: &dyn Observer<SolveScope>,
+    control: Control<'_, SolveScope>,
 ) -> Result<Outcome<f64>, SolveError> {
-    try_run(observer, |call| {
+    try_run(control, SolveScope::Solve, |call| {
         let total = blocks.len() as u64;
         let mut worst = 0.0_f64;
         for (block, x) in blocks.iter_mut().enumerate() {
@@ -109,9 +117,7 @@ pub fn solve(
                 }
                 Ok::<_, SolveError>(residual)
             })?;
-            call.nest(SolveScope::Smoothing(SmoothScope::Pass), |nest| {
-                smooth(x, nest).into_result()
-            })?;
+            call.nest(|control| smooth(x, control).into_result())?;
             call.advance(1, Some(total));
             worst = worst.max(residual);
         }
@@ -121,9 +127,9 @@ pub fn solve(
 
 // ---- instrumenting: parallel blocks
 
-pub fn solve_parallel(blocks: &mut [Vec<f64>], observer: &dyn Observer<SolveScope>) -> Outcome<()> {
+pub fn solve_parallel(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Outcome<()> {
     let total = blocks.len() as u64;
-    run(observer, |call| {
+    run(control, SolveScope::Solve, |call| {
         std::thread::scope(|threads| {
             let handles: Vec<_> = blocks
                 .iter_mut()
@@ -152,11 +158,8 @@ pub struct Iterate {
     pub k: u64,
 }
 
-pub fn iterate(
-    mut state: Iterate,
-    observer: &dyn Observer<SolveScope>,
-) -> Outcome<Iterate, Iterate> {
-    run(observer, |call| {
+pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<Iterate, Iterate> {
+    run(control, SolveScope::Solve, |call| {
         while state.k < 100 {
             state.x /= 2.0;
             state.k += 1;
@@ -171,8 +174,18 @@ pub fn iterate(
 
 // ---- instrumenting: check-only library
 
-pub fn count_to(n: u64, observer: &dyn Observer<std::convert::Infallible>) -> Outcome<u64> {
-    run(observer, |call| {
+#[derive(Clone, Debug)]
+pub struct Counting;
+
+impl Reports for Counting {
+    type Event = std::convert::Infallible;
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+}
+
+pub fn count_to(n: u64, control: Control<'_, Counting>) -> Outcome<u64> {
+    run(control, Counting, |call| {
         for i in 0..n {
             call.progress(i, Some(n));
             call.check()?;
@@ -183,57 +196,54 @@ pub fn count_to(n: u64, observer: &dyn Observer<std::convert::Infallible>) -> Ou
 
 // ---- observing: a rule
 
-pub struct FillCap {
-    budget: u64,
-    seen: AtomicU64,
-}
-
-impl FillCap {
-    pub const STOP: Stop = Stop::Rule("fill cap");
-}
-
-impl Observer<SolveScope> for FillCap {
-    fn check(&self) -> ControlFlow<Stop> {
-        match self.seen.load(Relaxed) > self.budget {
-            true => ControlFlow::Break(Self::STOP),
-            false => ControlFlow::Continue(()),
-        }
-    }
-    fn event(&self, event: &SolveEvent) {
-        if let SolveEvent::Step { .. } = event {
-            self.seen.fetch_add(1, Relaxed);
-        }
-    }
+pub fn fill_cap(seen: &AtomicU64, budget: u64) -> Rule<impl Fn(&SolveEvent) -> bool + Sync + '_> {
+    Rule::new("fill cap", move |event: &SolveEvent| {
+        matches!(event, SolveEvent::Step { .. }) && seen.fetch_add(1, Relaxed) >= budget
+    })
 }
 
 // ---- observing: a rule per scope
 
 pub struct Stagnation {
     patience: u32,
-    best: Mutex<(f64, u32)>,
+    flag: Flag,
 }
 
 impl Stagnation {
-    pub const STOP: Stop = Stop::Rule("stagnation");
+    pub const INTERRUPTION: Interruption = Interruption::Rule("stagnation");
 
     pub fn new(patience: u32) -> Self {
         Self {
             patience,
-            best: Mutex::new((f64::INFINITY, 0)),
+            flag: Flag::new(),
         }
     }
 }
 
-impl Observer<SolveScope> for Stagnation {
-    fn check(&self) -> ControlFlow<Stop> {
-        match self.best.lock().unwrap().1 >= self.patience {
-            true => ControlFlow::Break(Self::STOP),
-            false => ControlFlow::Continue(()),
-        }
+impl Interrupt for Stagnation {
+    fn check(&self) -> std::ops::ControlFlow<Interruption> {
+        self.flag.check()
     }
+}
+
+impl Listen<SolveScope> for Stagnation {
     // Each scope converges on its own, so each gets a fresh count.
     fn open(&self, _scope: &SolveScope) -> Opened<'_, SolveScope> {
-        Opened::With(Box::new(Stagnation::new(self.patience)))
+        Opened::With(Box::new(Patience {
+            rule: self,
+            best: Mutex::new((f64::INFINITY, 0)),
+        }))
+    }
+}
+
+struct Patience<'r> {
+    rule: &'r Stagnation,
+    best: Mutex<(f64, u32)>,
+}
+
+impl Listen<SolveScope> for Patience<'_> {
+    fn open(&self, scope: &SolveScope) -> Opened<'_, SolveScope> {
+        self.rule.open(scope)
     }
     fn event(&self, event: &SolveEvent) {
         if let SolveEvent::Step { residual } = *event {
@@ -242,6 +252,9 @@ impl Observer<SolveScope> for Stagnation {
                 true => (residual, 0),
                 false => (best.0, best.1 + 1),
             };
+            if best.1 >= self.rule.patience {
+                self.rule.flag.raise(Stagnation::INTERRUPTION);
+            }
         }
     }
 }
@@ -251,7 +264,7 @@ impl Observer<SolveScope> for Stagnation {
 #[derive(Default)]
 pub struct Closes(AtomicU64);
 
-impl<S: Reports> Observer<S> for Closes {
+impl<S: Reports> Listen<S> for Closes {
     fn closed(&self, _closed: Closed) {
         self.0.fetch_add(1, Relaxed);
     }
@@ -267,16 +280,17 @@ struct OneSweep<'t> {
     timer: &'t SweepTimer,
 }
 
-impl Observer<SolveScope> for SweepTimer {
+impl Listen<SolveScope> for SweepTimer {
     fn open(&self, scope: &SolveScope) -> Opened<'_, SolveScope> {
         match scope {
+            SolveScope::Solve => Opened::Same,
             SolveScope::Sweep { .. } => Opened::With(Box::new(OneSweep { timer: self })),
             SolveScope::Smoothing(_) => Opened::Skip,
         }
     }
 }
 
-impl Observer<SolveScope> for OneSweep<'_> {
+impl Listen<SolveScope> for OneSweep<'_> {
     fn closed(&self, closed: Closed) {
         if closed.elapsed > Duration::from_millis(100) {
             self.timer.slow.fetch_add(1, Relaxed);
@@ -286,12 +300,9 @@ impl Observer<SolveScope> for OneSweep<'_> {
 
 // ---- observing: a wrapper of the owner's own
 
-pub struct Quiet<O>(pub O);
+pub struct Quiet<L>(pub L);
 
-impl<S: Reports, O: Observer<S>> Observer<S> for Quiet<O> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.0.check()
-    }
+impl<S: Reports, L: Listen<S>> Listen<S> for Quiet<L> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         match hear(&self.0, scope) {
             Some(child) => Opened::With(Box::new(Quiet(child))),
@@ -311,32 +322,28 @@ fn solve_under_a_flag_and_a_deadline() {
     let mut blocks = vec![vec![1.0; 4]; 3];
     let outcome = solve(
         &mut blocks,
-        &(&cancel, Deadline::after(Duration::from_secs(30))),
+        Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &()),
     );
     assert!(matches!(outcome, Ok(Outcome::Completed(_))));
 }
 
 #[test]
-fn a_rule_stop_is_named() {
-    let cap = FillCap {
-        budget: 3,
-        seen: AtomicU64::new(0),
-    };
+fn a_rule_interruption_is_named() {
+    let seen = AtomicU64::new(0);
+    let cap = fill_cap(&seen, 3);
     let mut blocks = vec![vec![1.0; 4]; 3];
-    match solve(&mut blocks, &cap) {
-        Ok(Outcome::Stopped {
-            reason: FillCap::STOP,
-            ..
-        }) => {}
+    match solve(&mut blocks, Control::new(&cap, &cap)) {
+        Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => {}
         other => panic!("{other:?}"),
     }
+    assert_eq!(cap.interruption(), Interruption::Rule("fill cap"));
 }
 
 #[test]
 fn an_own_error_wins() {
     let mut blocks = vec![vec![1.0; 4], vec![]];
     assert_eq!(
-        solve(&mut blocks, &()),
+        solve(&mut blocks, Control::default()),
         Err(SolveError::Singular { block: 1 })
     );
 }
@@ -344,25 +351,39 @@ fn an_own_error_wins() {
 #[test]
 fn rules_and_listeners_compose() {
     let closes = Closes::default();
-    let rules = (
-        FillCap {
-            budget: 1000,
-            seen: AtomicU64::new(0),
-        },
-        Stagnation::new(5),
-    );
+    let seen = AtomicU64::new(0);
+    let cap = fill_cap(&seen, 1000);
+    let stagnation = Stagnation::new(5);
     let mut blocks = vec![vec![1.0; 4]; 2];
-    let outcome = solve(&mut blocks, &(&rules, &closes)).unwrap();
+    let outcome = solve(
+        &mut blocks,
+        Control::new(&(&cap, &stagnation), &(&cap, (&stagnation, &closes))),
+    )
+    .unwrap();
     assert!(matches!(outcome, Outcome::Completed(_)));
     assert!(closes.0.load(Relaxed) > 0);
 }
 
 #[test]
-fn an_optional_observer() {
-    let bar: Option<Closes> = None;
-    let shown: &dyn Observer<SolveScope> = bar.as_ref().map_or(&(), |b| b);
+fn a_rule_per_scope_interrupts_the_call() {
+    let stagnation = Stagnation::new(0);
     let mut blocks = vec![vec![1.0; 4]; 2];
-    assert!(solve(&mut blocks, &(Flag::new(), shown)).is_ok());
+    let outcome = solve(&mut blocks, Control::new(&stagnation, &stagnation));
+    assert_eq!(
+        outcome,
+        Ok(Outcome::Interrupted {
+            reason: Stagnation::INTERRUPTION,
+            residue: ()
+        })
+    );
+}
+
+#[test]
+fn an_optional_listener() {
+    let bar: Option<Closes> = None;
+    let shown: &dyn Listen<SolveScope> = bar.as_ref().map_or(&(), |b| b);
+    let mut blocks = vec![vec![1.0; 4]; 2];
+    assert!(solve(&mut blocks, Control::new(&Flag::new(), shown)).is_ok());
 }
 
 #[test]
@@ -371,8 +392,48 @@ fn state_per_scope_and_a_wrapper() {
         slow: AtomicU64::new(0),
     };
     let mut blocks = vec![vec![1.0; 4]; 2];
-    assert!(solve(&mut blocks, &Quiet(&timer)).is_ok());
+    assert!(solve(&mut blocks, Control::new(&(), &Quiet(&timer))).is_ok());
     assert_eq!(timer.slow.load(Relaxed), 0);
+}
+
+#[test]
+fn timings_sum_each_name() {
+    let timings = Timings::new();
+    let mut blocks = vec![vec![1.0; 4]; 2];
+    assert!(solve(&mut blocks, Control::new(&(), &timings)).is_ok());
+    let names: Vec<_> = timings.totals().into_keys().collect();
+    assert_eq!(names, ["smoothing pass", "solve", "sweep"]);
+}
+
+#[test]
+fn collect_keeps_what_it_picks() {
+    let residuals = Collect::new(|event: &SolveEvent| match event {
+        SolveEvent::Step { residual } => Some(*residual),
+        SolveEvent::Smoothing(_) => None,
+    });
+    let mut blocks = vec![vec![1.0; 4]; 2];
+    assert!(solve(&mut blocks, Control::new(&(), &residuals)).is_ok());
+    assert_eq!(residuals.into_inner().len(), 20);
+}
+
+#[test]
+fn a_nested_call_joins_the_tree() {
+    let (forward, outbox) = Recorder::<SolveScope>::new();
+    let mut blocks = vec![vec![1.0; 4]; 1];
+    assert!(solve(&mut blocks, Control::new(&(), &forward)).is_ok());
+    let record: Recorded<SolveScope> = outbox.record();
+    let scopes: Vec<_> = record.children.iter().map(|(scope, _)| scope).collect();
+    assert_eq!(
+        scopes,
+        [
+            &SolveScope::Sweep { block: 0 },
+            &SolveScope::Smoothing(SmoothScope::Pass)
+        ]
+    );
+    assert_eq!(
+        record.children[1].1.events,
+        [SolveEvent::Smoothing(SmoothEvent::Swept)]
+    );
 }
 
 #[test]
@@ -380,7 +441,7 @@ fn parallel_blocks_report_ordered_progress() {
     let (forward, outbox) = Recorder::<SolveScope>::new();
     let mut blocks = vec![vec![1.0; 4]; 8];
     assert_eq!(
-        solve_parallel(&mut blocks, &forward),
+        solve_parallel(&mut blocks, Control::new(&(), &forward)),
         Outcome::Completed(())
     );
     let record: Recorded<SolveScope> = outbox.record();
@@ -395,22 +456,25 @@ fn parallel_blocks_report_ordered_progress() {
 }
 
 #[test]
-fn a_stopped_iteration_resumes_from_its_residue() {
-    let cap = FillCap {
-        budget: 9,
-        seen: AtomicU64::new(0),
-    };
-    let Outcome::Stopped { residue, .. } = iterate(Iterate { x: 1.0, k: 0 }, &cap) else {
-        panic!("the cap stops it");
+fn an_interrupted_iteration_resumes_from_its_residue() {
+    let seen = AtomicU64::new(0);
+    let cap = fill_cap(&seen, 9);
+    let Outcome::Interrupted { residue, .. } =
+        iterate(Iterate { x: 1.0, k: 0 }, Control::new(&cap, &cap))
+    else {
+        panic!("the cap interrupts it");
     };
     assert_eq!(residue.k, 10);
     assert!(matches!(
-        iterate(residue, &()),
+        iterate(residue, Control::default()),
         Outcome::Completed(Iterate { k: 100, .. })
     ));
 }
 
 #[test]
-fn a_check_only_library_takes_any_control() {
-    assert_eq!(count_to(5, &Flag::new()), Outcome::Completed(5));
+fn a_check_only_library_takes_any_interruption() {
+    assert_eq!(
+        count_to(5, Control::new(&Flag::new(), &())),
+        Outcome::Completed(5)
+    );
 }

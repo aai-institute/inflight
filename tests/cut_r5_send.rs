@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use inflight::{run, Reports, Within};
+use inflight::{run, Control, Interruption, Reports, Within};
 mod common;
 use common::Recorder;
 
@@ -8,6 +8,9 @@ use common::Recorder;
 struct Algo;
 impl Reports for Algo {
     type Event = Rc<str>;
+    fn name(&self) -> &'static str {
+        "algo"
+    }
 }
 
 // The owner's owned, sendable form: same scopes, events as `String`.
@@ -15,6 +18,9 @@ impl Reports for Algo {
 struct Sent;
 impl Reports for Sent {
     type Event = String;
+    fn name(&self) -> &'static str {
+        "sent"
+    }
 }
 impl Within<Algo> for Sent {
     fn scope(_: &Algo) -> Self {
@@ -28,10 +34,10 @@ impl Within<Algo> for Sent {
 #[test]
 fn a_non_send_vocabulary_forwards_through_an_owned_one() {
     let (forward, outbox) = Recorder::<Sent>::new();
-    let _ = run::<Algo, _>(&forward, |call| {
+    let _ = run(Control::new(&(), &forward), Algo, |call| {
         call.within(Algo, |part| {
             part.event(|| Rc::from("x"));
-            Ok::<_, inflight::Stop>(())
+            Ok::<_, Interruption>(())
         })
     });
     assert_eq!(outbox.record().children[0].1.events, vec!["x".to_string()]);

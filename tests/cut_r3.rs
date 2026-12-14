@@ -1,15 +1,20 @@
-use std::ops::ControlFlow;
 use std::sync::Mutex;
 
 use inflight::{
-    hear, run, try_run, Closed, Flag, Observer, Opened, Outcome, Progress, Reports, Scope, Stop,
-    Within,
+    hear, run, try_run, Closed, Control, Flag, Interruption, Listen, Opened, Outcome, Progress,
+    Reports, Scope, Within,
 };
+
+mod common;
+use common::CountsChecks;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct A;
 impl Reports for A {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        "a"
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,6 +24,12 @@ enum B {
 }
 impl Reports for B {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        match self {
+            B::Mid => "mid",
+            B::Leaf => "leaf",
+        }
+    }
 }
 impl Within<A> for B {
     fn scope(_: &A) -> Self {
@@ -37,6 +48,13 @@ enum C {
 }
 impl Reports for C {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        match self {
+            C::Top => "top",
+            C::Mid => "mid",
+            C::Leaf => "leaf",
+        }
+    }
 }
 impl Within<B> for C {
     fn scope(b: &B) -> Self {
@@ -50,20 +68,18 @@ impl Within<B> for C {
     }
 }
 
-fn alg_a(observer: &dyn Observer<A>) -> Outcome<()> {
-    run(observer, |call| {
-        call.within(A, |a| {
-            (0..3).try_for_each(|k| {
-                a.event(|| k);
-                a.check()
-            })
+fn alg_a(control: Control<'_, A>) -> Outcome<()> {
+    run(control, A, |a| {
+        (0..3).try_for_each(|k| {
+            a.event(|| k);
+            a.check()
         })
     })
 }
 
-fn alg_b(observer: &dyn Observer<B>) -> Outcome<()> {
-    run(observer, |call| {
-        call.nest(B::Mid, |n| alg_a(n).into_result())
+fn alg_b(control: Control<'_, B>) -> Outcome<()> {
+    run(control, B::Mid, |call| {
+        call.nest(|n| alg_a(n).into_result())
     })
 }
 
@@ -84,14 +100,10 @@ struct Tap<'l> {
     name: String,
 }
 
-impl<S: Reports + std::fmt::Debug> Observer<S> for Tap<'_>
+impl<S: Reports + std::fmt::Debug> Listen<S> for Tap<'_>
 where
     S::Event: std::fmt::Debug,
 {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.log.push(format!("check {}", self.name));
-        ControlFlow::Continue(())
-    }
     fn open(&self, scope: &S) -> Opened<'_, S> {
         Opened::With(Box::new(Tap {
             log: self.log,
@@ -108,10 +120,9 @@ where
 
 struct SameTap<'l>(&'l Log);
 
-impl<S: Reports> Observer<S> for SameTap<'_> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.0.push("check same".into());
-        ControlFlow::Continue(())
+impl<S: Reports> Listen<S> for SameTap<'_> {
+    fn event(&self, _: &S::Event) {
+        self.0.push("event same".into());
     }
     fn closed(&self, _: Closed) {
         self.0.push("closed same".into());
@@ -119,24 +130,18 @@ impl<S: Reports> Observer<S> for SameTap<'_> {
 }
 
 #[test]
-fn three_vocabularies_nest_and_each_check_is_asked_once_per_safe_point() {
+fn three_vocabularies_nest_and_the_call_is_asked_once_per_safe_point() {
     let log = Log::default();
+    let checks = CountsChecks::default();
     let tap = Tap {
         log: &log,
-        name: "root".into(),
+        name: "unopened".into(),
     };
-    let outcome = run(&tap, |call: &Scope<'_, C>| {
-        call.nest(C::Top, |n| alg_b(n).into_result())
+    let outcome = run(Control::new(&checks, &tap), C::Top, |call| {
+        call.nest(|n| alg_b(n).into_result())
     });
     assert_eq!(outcome, Outcome::Completed(()));
-    for name in ["root", "Top", "Mid", "Leaf"] {
-        assert_eq!(
-            log.count(&format!("check {name}")),
-            3,
-            "{name}: {:?}",
-            log.0
-        );
-    }
+    assert_eq!(checks.count(), 3);
     for name in ["Top", "Mid", "Leaf"] {
         assert_eq!(
             log.count(&format!("closed {name} Completed")),
@@ -149,72 +154,79 @@ fn three_vocabularies_nest_and_each_check_is_asked_once_per_safe_point() {
 }
 
 #[test]
-fn a_same_observer_in_a_tuple_under_a_wrapper_is_asked_once_per_safe_point_at_depth() {
+fn a_same_listener_in_a_tuple_under_a_wrapper_hears_each_report_once_at_depth() {
     let log = Log::default();
-    let observer = Wrap((
+    let checks = CountsChecks::default();
+    let listener = Wrap((
         SameTap(&log),
         Tap {
             log: &log,
-            name: "root".into(),
+            name: "unopened".into(),
         },
     ));
-    let outcome = run(&observer, |call: &Scope<'_, C>| {
-        call.within(C::Top, |t| {
-            t.within(C::Mid, |m| {
-                m.within(C::Leaf, |l| (0..3).try_for_each(|_| l.check()))
+    let outcome = run(Control::new(&checks, &listener), C::Top, |t| {
+        t.within(C::Mid, |m| {
+            m.within(C::Leaf, |l| {
+                (0..3).try_for_each(|k| {
+                    l.event(|| k);
+                    l.check()
+                })
             })
         })
     });
     assert_eq!(outcome, Outcome::Completed(()));
-    assert_eq!(log.count("check same"), 3, "{:?}", log.0);
-    assert_eq!(log.count("closed same"), 4, "{:?}", log.0);
-    for name in ["root", "Top", "Mid", "Leaf"] {
+    assert_eq!(checks.count(), 3);
+    assert_eq!(log.count("event same"), 3, "{:?}", log.0);
+    assert_eq!(log.count("closed same"), 3, "{:?}", log.0);
+    for name in ["Top", "Mid", "Leaf"] {
         assert_eq!(
-            log.count(&format!("check {name}")),
-            3,
+            log.count(&format!("closed {name} Completed")),
+            1,
             "{name}: {:?}",
             log.0
         );
     }
+    assert_eq!(log.count("event Leaf 0"), 1, "{:?}", log.0);
 }
 
 #[test]
-fn same_observer_through_nest_at_depth_asked_once() {
+fn same_listener_through_nest_at_depth_hears_once() {
     let log = Log::default();
-    let observer = (
+    let listener = (
         SameTap(&log),
         Tap {
             log: &log,
-            name: "root".into(),
+            name: "unopened".into(),
         },
     );
-    let outcome = run(&observer, |call: &Scope<'_, C>| {
-        call.nest(C::Top, |n| alg_b(n).into_result())
+    let outcome = run(Control::new(&(), &listener), C::Top, |call| {
+        call.nest(|n| alg_b(n).into_result())
     });
     assert_eq!(outcome, Outcome::Completed(()));
-    assert_eq!(log.count("check same"), 3, "{:?}", log.0);
+    assert_eq!(log.count("event same"), 3, "{:?}", log.0);
+    assert_eq!(log.count("closed same"), 3, "{:?}", log.0);
 }
 
 // An inner part with its own error, wrapped by the outer algorithm's error as any `?` does.
 #[derive(Debug, PartialEq)]
 enum InnerError {
-    Stopped(Stop),
+    Interrupted(Interruption),
     Singular,
 }
-impl From<Stop> for InnerError {
-    fn from(s: Stop) -> Self {
-        Self::Stopped(s)
+impl From<Interruption> for InnerError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
 
 #[derive(Debug, PartialEq)]
 enum SolveError {
-    Stopped(Stop),
+    Interrupted(Interruption),
     Factor(InnerError),
 }
-impl From<Stop> for SolveError {
-    fn from(s: Stop) -> Self {
-        Self::Stopped(s)
+impl From<Interruption> for SolveError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
 impl From<InnerError> for SolveError {
@@ -229,86 +241,95 @@ fn factor(scope: &Scope<'_, C>) -> Result<(), InnerError> {
 }
 
 #[test]
-fn a_stop_wrapped_by_an_outer_error_ends_the_call_stopped() {
+fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
     let flag = Flag::new();
-    flag.raise(Stop::Requested);
-    let result = try_run(&flag, |call: &Scope<'_, C>| -> Result<(), SolveError> {
-        call.within(C::Top, |t| Ok(factor(t)?))
-    });
+    flag.raise(Interruption::Requested);
+    let result = try_run(
+        Control::new(&flag, &()),
+        C::Top,
+        |call| -> Result<(), SolveError> { call.within(C::Mid, |t| Ok(factor(t)?)) },
+    );
     assert_eq!(
         result,
-        Ok(Outcome::Stopped {
-            reason: Stop::Requested,
+        Ok(Outcome::Interrupted {
+            reason: Interruption::Requested,
             residue: ()
         })
     );
 }
 
-// An error that records where the stop hit.
+// An error that records where the interruption hit.
 #[derive(Debug, PartialEq)]
 enum IterError {
-    Interrupted { stop: Stop, iteration: u64 },
+    Interrupted {
+        reason: Interruption,
+        iteration: u64,
+    },
 }
-impl From<Stop> for IterError {
-    fn from(stop: Stop) -> Self {
-        Self::Interrupted { stop, iteration: 0 }
+impl From<Interruption> for IterError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted {
+            reason,
+            iteration: 0,
+        }
     }
 }
 
 #[test]
-fn a_stop_with_context_ends_the_call_stopped() {
+fn an_interruption_with_context_ends_the_call_interrupted() {
     let flag = Flag::new();
-    let result = try_run(&flag, |call: &Scope<'_, C>| -> Result<(), IterError> {
-        (1..5).try_for_each(|iteration| {
-            if iteration == 3 {
-                flag.raise(Stop::Requested);
-            }
-            call.check()
-                .map_err(|stop| IterError::Interrupted { stop, iteration })
-        })
-    });
+    let result = try_run(
+        Control::new(&flag, &()),
+        C::Top,
+        |call| -> Result<(), IterError> {
+            (1..5).try_for_each(|iteration| {
+                if iteration == 3 {
+                    flag.raise(Interruption::Requested);
+                }
+                call.check()
+                    .map_err(|reason| IterError::Interrupted { reason, iteration })
+            })
+        },
+    );
     assert_eq!(
         result,
-        Ok(Outcome::Stopped {
-            reason: Stop::Requested,
+        Ok(Outcome::Interrupted {
+            reason: Interruption::Requested,
             residue: ()
         })
     );
 }
 
-impl inflight::Stopping for InnerError {
-    fn stop(&self) -> Option<Stop> {
+impl inflight::Interrupting for InnerError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(stop) => Some(*stop),
+            Self::Interrupted(reason) => Some(*reason),
             Self::Singular => None,
         }
     }
 }
 
-impl inflight::Stopping for SolveError {
-    fn stop(&self) -> Option<Stop> {
+impl inflight::Interrupting for SolveError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(stop) => Some(*stop),
-            Self::Factor(error) => error.stop(),
+            Self::Interrupted(reason) => Some(*reason),
+            Self::Factor(error) => error.interruption(),
         }
     }
 }
 
-impl inflight::Stopping for IterError {
-    fn stop(&self) -> Option<Stop> {
+impl inflight::Interrupting for IterError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Interrupted { stop, .. } => Some(*stop),
+            Self::Interrupted { reason, .. } => Some(*reason),
         }
     }
 }
 
-// Passes everything on and wraps each child it hears, as an observer that thins or filters does.
-struct Wrap<O>(O);
+// Passes everything on and wraps each child it hears, as a listener that thins or filters does.
+struct Wrap<L>(L);
 
-impl<S: Reports, O: Observer<S>> Observer<S> for Wrap<O> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.0.check()
-    }
+impl<S: Reports, L: Listen<S>> Listen<S> for Wrap<L> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         match hear(&self.0, scope) {
             Some(child) => Opened::With(Box::new(Wrap(child))),

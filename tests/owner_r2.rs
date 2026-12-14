@@ -2,7 +2,9 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use inflight::{run, Closed, Observer, Opened, Outcome, Progress, Reports, Stop};
+use inflight::{
+    run, Control, Flag, Interrupt, Interruption, Listen, Opened, Outcome, Progress, Reports,
+};
 mod common;
 use common::Standard;
 
@@ -15,6 +17,9 @@ enum SolveEvent {
 }
 impl Reports for Solve {
     type Event = SolveEvent;
+    fn name(&self) -> &'static str {
+        "solve"
+    }
 }
 impl Standard for SolveEvent {
     fn is_iteration(&self) -> bool {
@@ -29,7 +34,7 @@ impl Standard for SolveEvent {
 
 // Generic ETA bar: needs only Progress and time; no Standard.
 struct Eta(Mutex<Option<(Instant, String)>>);
-impl<S: Reports> Observer<S> for Eta {
+impl<S: Reports> Listen<S> for Eta {
     fn progress(&self, p: Progress) {
         let mut g = self.0.lock().unwrap();
         let start = g.get_or_insert((Instant::now(), String::new())).0;
@@ -42,33 +47,48 @@ impl<S: Reports> Observer<S> for Eta {
     }
 }
 
-// Generic max wall time per iteration, per scope: Iteration alone suffices.
+// Generic max wall time per iteration, per scope: Iteration alone suffices. A listener cannot
+// interrupt, so it raises its flag, which interrupts at the next safe point.
 struct PerIteration {
     budget: Duration,
-    last: Mutex<Option<Instant>>,
+    flag: Flag,
 }
-impl<S: Reports> Observer<S> for PerIteration
+impl Interrupt for PerIteration {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.flag.check()
+    }
+}
+impl<S: Reports> Listen<S> for PerIteration
 where
     S::Event: Standard,
 {
-    fn check(&self) -> ControlFlow<Stop> {
-        match *self.last.lock().unwrap() {
-            Some(t) if t.elapsed() > self.budget => ControlFlow::Break(Stop::Deadline),
-            _ => ControlFlow::Continue(()),
-        }
-    }
     fn open(&self, _: &S) -> Opened<'_, S> {
-        Opened::With(Box::new(PerIteration {
-            budget: self.budget,
-            last: Mutex::new(Some(Instant::now())),
+        Opened::With(Box::new(PerIterationIn {
+            rule: self,
+            last: Mutex::new(Instant::now()),
         }))
+    }
+}
+struct PerIterationIn<'r> {
+    rule: &'r PerIteration,
+    last: Mutex<Instant>,
+}
+impl<S: Reports> Listen<S> for PerIterationIn<'_>
+where
+    S::Event: Standard,
+{
+    fn open(&self, scope: &S) -> Opened<'_, S> {
+        Listen::<S>::open(self.rule, scope)
     }
     fn event(&self, e: &S::Event) {
         if e.is_iteration() {
-            *self.last.lock().unwrap() = Some(Instant::now());
+            let mut last = self.last.lock().unwrap();
+            if last.elapsed() > self.rule.budget {
+                self.rule.flag.raise(Interruption::Deadline);
+            }
+            *last = Instant::now();
         }
     }
-    fn closed(&self, _: Closed) {}
 }
 
 #[test]
@@ -76,9 +96,9 @@ fn eta_and_per_iteration_need_no_payload() {
     let eta = Eta(Mutex::new(None));
     let per = PerIteration {
         budget: Duration::from_millis(5),
-        last: Mutex::new(None),
+        flag: Flag::new(),
     };
-    let out = run(&(&eta, &per), |call| {
+    let out = run(Control::new(&per, &(&eta, &per)), Solve, |call| {
         call.within(Solve, |s| {
             for k in 0..10u64 {
                 if k == 3 {
@@ -93,11 +113,12 @@ fn eta_and_per_iteration_need_no_payload() {
     });
     assert_eq!(
         out,
-        Outcome::Stopped {
-            reason: Stop::Deadline,
+        Outcome::Interrupted {
+            reason: Interruption::Deadline,
             residue: ()
         }
     );
+    // The slow iteration's event raises the flag; the next check interrupts.
     assert!(eta
         .0
         .lock()
@@ -105,53 +126,67 @@ fn eta_and_per_iteration_need_no_payload() {
         .as_ref()
         .unwrap()
         .1
-        .starts_with("3/10"));
+        .starts_with("4/10"));
 }
 
-// Generic stagnation: stop once `patience` residuals in a row did not beat the best by `factor`.
+// Generic stagnation: interrupt once `patience` residuals in a row did not beat the best by
+// `factor`, judged per scope.
 struct Stagnation {
     patience: u32,
     factor: f64,
-    state: Mutex<(f64, u32)>,
+    flag: Flag,
 }
-impl<S: Reports> Observer<S> for Stagnation
+impl Interrupt for Stagnation {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.flag.check()
+    }
+}
+impl<S: Reports> Listen<S> for Stagnation
 where
     S::Event: Standard,
 {
-    fn check(&self) -> ControlFlow<Stop> {
-        match self.state.lock().unwrap().1 >= self.patience {
-            true => ControlFlow::Break(Stop::Requested),
-            false => ControlFlow::Continue(()),
-        }
-    }
     fn open(&self, _: &S) -> Opened<'_, S> {
-        Opened::With(Box::new(Stagnation {
-            patience: self.patience,
-            factor: self.factor,
+        Opened::With(Box::new(StagnationIn {
+            rule: self,
             state: Mutex::new((f64::INFINITY, 0)),
         }))
+    }
+}
+struct StagnationIn<'r> {
+    rule: &'r Stagnation,
+    state: Mutex<(f64, u32)>,
+}
+impl<S: Reports> Listen<S> for StagnationIn<'_>
+where
+    S::Event: Standard,
+{
+    fn open(&self, scope: &S) -> Opened<'_, S> {
+        Listen::<S>::open(self.rule, scope)
     }
     fn event(&self, e: &S::Event) {
         if let Some(r) = e.residual() {
             let mut s = self.state.lock().unwrap();
-            *s = match r < s.0 * self.factor {
+            *s = match r < s.0 * self.rule.factor {
                 true => (r, 0),
                 false => (s.0, s.1 + 1),
             };
+            if s.1 >= self.rule.patience {
+                self.rule.flag.raise(Interruption::Requested);
+            }
         }
     }
 }
 
 #[test]
-fn a_residual_rule_stops_at_the_next_check() {
+fn a_residual_rule_interrupts_at_the_next_check() {
     let stall = Stagnation {
         patience: 3,
         factor: 0.9,
-        state: Mutex::new((f64::INFINITY, 0)),
+        flag: Flag::new(),
     };
     let mut steps = 0;
-    let out = run(&stall, |call| {
-        call.within(Solve, |s| -> Result<(), Stop> {
+    let out = run(Control::new(&stall, &stall), Solve, |call| {
+        call.within(Solve, |s| -> Result<(), Interruption> {
             loop {
                 s.check()?;
                 steps += 1;
@@ -162,8 +197,8 @@ fn a_residual_rule_stops_at_the_next_check() {
     });
     assert_eq!(
         out,
-        Outcome::Stopped {
-            reason: Stop::Requested,
+        Outcome::Interrupted {
+            reason: Interruption::Requested,
             residue: ()
         }
     );

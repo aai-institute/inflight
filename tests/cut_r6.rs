@@ -1,18 +1,26 @@
-use std::ops::ControlFlow;
 use std::sync::Mutex;
 
-use inflight::{run, Closed, Flag, Observer, Opened, Reports, Scope, Stop};
+use inflight::{run, Closed, Control, Flag, Interruption, Listen, Opened, Outcome, Reports, Scope};
+
+mod common;
+use common::CountsChecks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Out(&'static str);
 impl Reports for Out {
     type Event = ();
+    fn name(&self) -> &'static str {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct In(&'static str);
 impl Reports for In {
     type Event = ();
+    fn name(&self) -> &'static str {
+        self.0
+    }
 }
 
 impl inflight::Within<In> for Out {
@@ -28,13 +36,13 @@ impl inflight::Within<In> for Out {
 struct Log(Mutex<Vec<String>>);
 struct Named<'l>(&'l Log, &'static str);
 
-impl Observer<Out> for Log {
+impl Listen<Out> for Log {
     fn open(&self, scope: &Out) -> Opened<'_, Out> {
         self.0.lock().unwrap().push(format!("open {}", scope.0));
         Opened::With(Box::new(Named(self, scope.0)))
     }
 }
-impl Observer<Out> for Named<'_> {
+impl Listen<Out> for Named<'_> {
     fn open(&self, scope: &Out) -> Opened<'_, Out> {
         self.0.open(scope)
     }
@@ -44,8 +52,8 @@ impl Observer<Out> for Named<'_> {
     }
 }
 
-fn inner(observer: &dyn Observer<In>, flag: &Flag) -> inflight::Outcome<()> {
-    run(&(observer, flag), |call| {
+fn inner(control: Control<'_, In>, name: &'static str) -> Outcome<()> {
+    run(control, In(name), |call| {
         call.within(In("work"), |w| w.check())
     })
 }
@@ -54,11 +62,9 @@ fn inner(observer: &dyn Observer<In>, flag: &Flag) -> inflight::Outcome<()> {
 #[test]
 fn a_let_bound_nest_closes_before_its_sibling_opens() {
     let log = Log::default();
-    run(&log, |call: &Scope<'_, Out>| {
-        let _ = call.nest(Out("reducing"), |reducing| {
-            inner(reducing, &Flag::new()).into_result()
-        });
-        call.within(Out("factoring"), |_| Ok::<_, Stop>(()))
+    run(Control::new(&(), &log), Out("call"), |call| {
+        let _ = call.nest(|reducing| inner(reducing, "reducing").into_result());
+        call.within(Out("factoring"), |_| Ok::<_, Interruption>(()))
     });
     let log = log.0.into_inner().unwrap();
     let close = log
@@ -70,43 +76,40 @@ fn a_let_bound_nest_closes_before_its_sibling_opens() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "a Nest hears one inner call")]
-fn a_reused_nest_reports_how_the_last_inner_call_ended() {
+fn a_reused_nest_opens_a_scope_per_inner_call_each_ending_as_it_ended() {
     let log = Log::default();
     let stop = Flag::new();
-    stop.raise(Stop::Requested);
-    run(&log, |call: &Scope<'_, Out>| {
-        call.nest(Out("phase"), |nest| {
-            let _ = inner(nest, &Flag::new());
-            let second = inner(nest, &stop);
-            assert!(matches!(second, inflight::Outcome::Stopped { .. }));
-            Ok::<_, Stop>(())
-        })?;
-        Ok(())
+    let outcome = run(Control::new(&stop, &log), Out("call"), |call| {
+        call.nest(|nest| {
+            inner(nest, "phase").into_result()?;
+            stop.raise(Interruption::Requested);
+            let second = inner(nest, "phase");
+            assert!(matches!(second, Outcome::Interrupted { .. }));
+            second.into_result()
+        })
     });
+    assert!(matches!(outcome, Outcome::Interrupted { .. }));
     let log = log.0.into_inner().unwrap();
-    assert!(
-        log.contains(&"close phase Stopped(Requested)".to_string()),
+    let phases: Vec<_> = log
+        .iter()
+        .filter(|l| l.starts_with("close phase"))
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "close phase Completed",
+            "close phase Interrupted(Requested)"
+        ],
         "{log:#?}"
     );
-}
-
-#[derive(Default)]
-struct CountsChecks(Mutex<u32>);
-impl Observer<Out> for CountsChecks {
-    fn check(&self) -> ControlFlow<Stop> {
-        *self.0.lock().unwrap() += 1;
-        ControlFlow::Continue(())
-    }
 }
 
 #[test]
 fn parallel_inner_safe_points_ask_the_outer_check_once_each() {
     let checks = CountsChecks::default();
-    run(&checks, |call: &Scope<'_, Out>| {
-        let _ = call.nest(Out("phase"), |nest| {
-            run(nest, |inner: &Scope<'_, In>| {
+    run(Control::new(&checks, &()), Out("call"), |call| {
+        let _ = call.nest(|nest| {
+            run(nest, In("phase"), |inner: &Scope<'_, In>| {
                 std::thread::scope(|t| {
                     for _ in 0..4 {
                         t.spawn(|| inner.within(In("block"), |b| b.check()));
@@ -118,5 +121,5 @@ fn parallel_inner_safe_points_ask_the_outer_check_once_each() {
         });
         Ok(())
     });
-    assert_eq!(*checks.0.lock().unwrap(), 4);
+    assert_eq!(checks.count(), 4);
 }

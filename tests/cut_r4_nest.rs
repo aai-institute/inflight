@@ -1,16 +1,19 @@
 use std::sync::Mutex;
 
-use inflight::{run, Observer, Progress, Reports, Stop};
+use inflight::{run, Control, Interruption, Listen, Progress, Reports};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct A;
 impl Reports for A {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        "a"
+    }
 }
 
 #[derive(Default)]
 struct Seen(Mutex<Vec<(u64, Option<u64>)>>);
-impl Observer<A> for Seen {
+impl Listen<A> for Seen {
     fn progress(&self, p: Progress) {
         self.0.lock().unwrap().push((p.done, p.total));
     }
@@ -19,19 +22,19 @@ impl Observer<A> for Seen {
 #[test]
 fn inner_root_progress_leaves_outer_count_alone() {
     let seen = Seen::default();
-    let _ = run(&seen, |call| {
+    let _ = run(Control::new(&(), &seen), A, |call| {
         call.within(A, |blocks| {
             for _ in 0..2 {
-                let _ = blocks.nest(A, |nest| {
-                    run(nest, |inner| {
+                let _ = blocks.nest(|nest| {
+                    run(nest, A, |inner| {
                         inner.advance(500, Some(1000));
-                        Ok::<(), Stop>(())
+                        Ok::<(), Interruption>(())
                     })
                     .into_result()
                 });
                 blocks.advance(1, Some(2));
             }
-            Ok::<(), Stop>(())
+            Ok::<(), Interruption>(())
         })
     });
     assert_eq!(
