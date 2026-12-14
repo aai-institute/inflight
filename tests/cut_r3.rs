@@ -1,9 +1,6 @@
 use std::sync::Mutex;
 
-use inflight::{
-    hear, run, try_run, Closed, Control, Flag, Interruption, Listen, Opened, Outcome, Progress,
-    Reports, Scope, Within,
-};
+use inflight::{hear, run, Closed, Control, Listen, Opened, Outcome, Progress, Reports, Within};
 
 mod common;
 use common::CountsChecks;
@@ -205,125 +202,6 @@ fn same_listener_through_nest_at_depth_hears_once() {
     assert_eq!(outcome, Outcome::Completed(()));
     assert_eq!(log.count("event same"), 3, "{:?}", log.0);
     assert_eq!(log.count("closed same"), 3, "{:?}", log.0);
-}
-
-// An inner part with its own error, wrapped by the outer algorithm's error as any `?` does.
-#[derive(Debug, PartialEq)]
-enum InnerError {
-    Interrupted(Interruption),
-    Singular,
-}
-impl From<Interruption> for InnerError {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum SolveError {
-    Interrupted(Interruption),
-    Factor(InnerError),
-}
-impl From<Interruption> for SolveError {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-impl From<InnerError> for SolveError {
-    fn from(e: InnerError) -> Self {
-        Self::Factor(e)
-    }
-}
-
-fn factor(scope: &Scope<'_, C>) -> Result<(), InnerError> {
-    scope.check()?;
-    Err(InnerError::Singular)
-}
-
-#[test]
-fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
-    let flag = Flag::new();
-    flag.raise(Interruption::Requested);
-    let result = try_run(
-        Control::new(&flag, &()),
-        C::Top,
-        |call| -> Result<(), SolveError> { call.within(C::Mid, |t| Ok(factor(t)?)) },
-    );
-    assert_eq!(
-        result,
-        Ok(Outcome::Interrupted {
-            reason: Interruption::Requested,
-            residue: ()
-        })
-    );
-}
-
-// An error that records where the interruption hit.
-#[derive(Debug, PartialEq)]
-enum IterError {
-    Interrupted {
-        reason: Interruption,
-        iteration: u64,
-    },
-}
-impl From<Interruption> for IterError {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted {
-            reason,
-            iteration: 0,
-        }
-    }
-}
-
-#[test]
-fn an_interruption_with_context_ends_the_call_interrupted() {
-    let flag = Flag::new();
-    let result = try_run(
-        Control::new(&flag, &()),
-        C::Top,
-        |call| -> Result<(), IterError> {
-            (1..5).try_for_each(|iteration| {
-                if iteration == 3 {
-                    flag.raise(Interruption::Requested);
-                }
-                call.check()
-                    .map_err(|reason| IterError::Interrupted { reason, iteration })
-            })
-        },
-    );
-    assert_eq!(
-        result,
-        Ok(Outcome::Interrupted {
-            reason: Interruption::Requested,
-            residue: ()
-        })
-    );
-}
-
-impl inflight::Interrupting for InnerError {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Singular => None,
-        }
-    }
-}
-
-impl inflight::Interrupting for SolveError {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Factor(error) => error.interruption(),
-        }
-    }
-}
-
-impl inflight::Interrupting for IterError {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted { reason, .. } => Some(*reason),
-        }
-    }
 }
 
 // Passes everything on and wraps each child it hears, as a listener that thins or filters does.

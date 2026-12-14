@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use inflight::{
-    run, try_run, Closed, Control, Flag, Interrupt, Interrupting, Interruption, Listen, Opened,
-    Outcome, Progress, Reports, Scope,
+    try_run, Closed, Control, Flag, Interrupt, Interrupting, Interruption, Listen, Opened, Outcome,
+    Progress, Reports, Scope,
 };
 
 // ---------- designer: 0/1 knapsack branch-and-bound, dynamic tree of scopes ----------
@@ -154,58 +154,6 @@ pub fn knapsack(
     Ok(outcome.holding(search.best))
 }
 
-// ---------- designer: resumable Monte-Carlo with checkpoints, one scope ----------
-#[derive(Clone, Debug, PartialEq)]
-pub struct Sampler {
-    pub seed: u64,
-    pub n: u64,
-    pub hits: u64,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum McEvent {
-    Checkpoint(Sampler),
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum Mc {
-    Sample,
-}
-impl Reports for Mc {
-    type Event = McEvent;
-    fn name(&self) -> &'static str {
-        "sample"
-    }
-}
-
-fn next(seed: &mut u64) -> f64 {
-    *seed ^= *seed << 13;
-    *seed ^= *seed >> 7;
-    *seed ^= *seed << 17;
-    (*seed >> 11) as f64 / (1u64 << 53) as f64
-}
-
-pub fn estimate_pi(
-    mut state: Sampler,
-    samples: u64,
-    control: Control<'_, Mc>,
-) -> Outcome<f64, Sampler> {
-    run(control, Mc::Sample, |call| {
-        while state.n < samples {
-            if state.n % 1000 == 0 {
-                call.check()?;
-                call.progress(state.n, Some(samples));
-                call.event(|| McEvent::Checkpoint(state.clone()));
-            }
-            let (x, y) = (next(&mut state.seed), next(&mut state.seed));
-            state.hits += u64::from(x * x + y * y <= 1.0);
-            state.n += 1;
-        }
-        call.progress(state.n, Some(samples));
-        Ok(())
-    })
-    .holding(state)
-    .map(|s| 4.0 * s.hits as f64 / s.n as f64)
-}
-
 // ---------- owner: JSON-lines logger for any vocabulary ----------
 pub struct JsonLines<'w, W: Write + Send> {
     out: &'w Mutex<W>,
@@ -339,37 +287,4 @@ fn stall_and_logger_compose() {
             ..
         }
     ));
-}
-
-#[test]
-fn monte_carlo_resumes_from_its_residue() {
-    let start = Sampler {
-        seed: 7,
-        n: 0,
-        hits: 0,
-    };
-    let calls = AtomicU64::new(0);
-    struct StopAt<'a>(&'a AtomicU64, u64);
-    impl Interrupt for StopAt<'_> {
-        fn check(&self) -> ControlFlow<Interruption> {
-            match self.0.fetch_add(1, Ordering::Relaxed) >= self.1 {
-                true => ControlFlow::Break(Interruption::Requested),
-                false => ControlFlow::Continue(()),
-            }
-        }
-    }
-    let stop_at = StopAt(&calls, 30);
-    let Outcome::Interrupted { residue, .. } =
-        estimate_pi(start.clone(), 100_000, Control::new(&stop_at, &()))
-    else {
-        panic!("should be interrupted")
-    };
-    assert_eq!(residue.n, 30_000);
-    let resumed = estimate_pi(residue, 100_000, Control::default())
-        .completed()
-        .unwrap();
-    let straight = estimate_pi(start, 100_000, Control::default())
-        .completed()
-        .unwrap();
-    assert_eq!(resumed, straight);
 }

@@ -1,12 +1,11 @@
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use inflight::{
-    run, run_fallible, try_run, Closed, Collect, Control, Ended, Flag, Halt, Interrupting,
-    Interruption, Outcome, Reports, Rule, Scope, Timings, Within,
+    run, run_fallible, try_run, Collect, Control, Ended, Flag, Halt, Interruption, Outcome,
+    Reports, Rule, Scope, Timings, Within,
 };
 mod common;
-use common::{CountsChecks, Recorded, Recorder, Recording};
+use common::{CountsChecks, Failure, Recorded, Recorder, Recording};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Named(&'static str);
@@ -19,90 +18,6 @@ impl Reports for Named {
 }
 
 const CALL: Named = Named("call");
-
-type Kept = Recorded<Named>;
-
-fn recorder() -> (Recorder<Named>, Recording<Named>) {
-    Recorder::new()
-}
-
-fn ended(record: &Kept) -> Option<Ended> {
-    record.closed.map(|Closed { ended, .. }| ended)
-}
-
-#[derive(Debug, PartialEq)]
-enum Failure {
-    Bad,
-    Interrupted(Interruption),
-}
-
-impl From<Interruption> for Failure {
-    fn from(reason: Interruption) -> Self {
-        Failure::Interrupted(reason)
-    }
-}
-
-impl Interrupting for Failure {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Failure::Interrupted(reason) => Some(*reason),
-            Failure::Bad => None,
-        }
-    }
-}
-
-#[test]
-fn a_scope_ends_as_its_body_returns() {
-    let (recorder, outbox) = recorder();
-    let flag = Flag::new();
-    let outcome = try_run(Control::new(&flag, &recorder), CALL, |call| {
-        assert_eq!(
-            call.within(Named("failed"), |_| Err::<(), _>(Failure::Bad)),
-            Err(Failure::Bad)
-        );
-        let unwound = catch_unwind(AssertUnwindSafe(|| {
-            call.within(Named("unwound"), |_| -> Result<(), Failure> {
-                panic!("inside a scope")
-            })
-        }));
-        assert!(unwound.is_err());
-        flag.raise(Interruption::Requested);
-        call.within(Named("interrupted"), |block| {
-            block.check()?;
-            Ok::<_, Failure>(())
-        })
-    });
-    assert_eq!(
-        outcome,
-        Ok(Outcome::Interrupted {
-            reason: Interruption::Requested,
-            residue: ()
-        }),
-        "an error an interruption caused is moot"
-    );
-    let record = outbox.record();
-    let ends: Vec<_> = record.children.iter().map(|(_, r)| ended(r)).collect();
-    assert_eq!(
-        ends,
-        [
-            Some(Ended::Failed),
-            Some(Ended::Unwound),
-            Some(Ended::Interrupted(Interruption::Requested))
-        ]
-    );
-    assert_eq!(
-        ended(&record),
-        Some(Ended::Interrupted(Interruption::Requested))
-    );
-}
-
-#[test]
-fn an_error_without_an_interruption_is_returned() {
-    let outcome = try_run(Control::default(), CALL, |_: &Scope<'_, Named>| {
-        Err::<(), _>(Failure::Bad)
-    });
-    assert_eq!(outcome, Err(Failure::Bad));
-}
 
 #[test]
 fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {

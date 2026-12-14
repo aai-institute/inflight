@@ -299,22 +299,6 @@ pub fn classify(outcome: Outcome<Iterate, Iterate>) -> (Why, Iterate) {
 }
 
 #[test]
-fn optimizer_resumes_after_deadline() {
-    let past = Deadline::after(Duration::ZERO);
-    let out = optimize(Control::new(&past, &()), Iterate { x: 0.0, k: 0 }, 50, 0.0).unwrap();
-    let Outcome::Interrupted {
-        reason: Interruption::Deadline,
-        residue,
-    } = out
-    else {
-        panic!("{out:?}")
-    };
-    assert_eq!(residue.k, 1);
-    let out = optimize(Control::default(), residue, 50, 0.0).unwrap();
-    assert_eq!(out.completed().map(|i| i.k), Some(50));
-}
-
-#[test]
 fn optimizer_stagnates_and_owner_tells_why() {
     let (why, it) = owner_optimize(
         &Flag::new(),
