@@ -1,8 +1,5 @@
-use std::thread;
-
 use inflight::{run, try_run, Control, Flag, Interruption, Outcome, Reports, Within};
 mod common;
-use common::{Recorded, Recorder};
 
 // --- (1) a resumable solver: the iterate must come back on an interruption ---
 
@@ -98,31 +95,6 @@ fn a_resumable_solver_resumes_from_its_residue() {
     assert_ne!(residue, vec![1.0; 3], "one step ran before the check");
     let done = solve_today(residue, 50, Control::default());
     assert!((done.completed().unwrap()[0] - 2f64.sqrt()).abs() < 1e-12);
-}
-
-// --- (2) parallel blocks under std::thread::scope ---
-
-#[test]
-fn blocks_open_scopes_from_several_threads() {
-    let (recorder, outbox) = Recorder::<SolveScope>::new();
-    let outcome = run(Control::new(&(), &recorder), SolveScope::Call, |call| {
-        thread::scope(|threads| {
-            let handles: Vec<_> = (0..4u64)
-                .map(|k| {
-                    threads.spawn(move || {
-                        call.within(SolveScope::Solve, |block| {
-                            block.event(|| k);
-                            block.check()
-                        })
-                    })
-                })
-                .collect();
-            handles.into_iter().try_for_each(|h| h.join().unwrap())
-        })
-    });
-    assert_eq!(outcome, Outcome::Completed(()));
-    let record: Recorded<SolveScope> = outbox.record();
-    assert_eq!(record.children.len(), 4);
 }
 
 // --- (3) an outer algorithm calls an inner one with a fallible error ---

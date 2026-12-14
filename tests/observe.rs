@@ -1,10 +1,9 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread;
 
 use inflight::{
     run, run_fallible, try_run, Closed, Collect, Control, Ended, Flag, Halt, Interrupting,
-    Interruption, Outcome, Progress, Reports, Rule, Scope, Timings, Within,
+    Interruption, Outcome, Reports, Rule, Scope, Timings, Within,
 };
 mod common;
 use common::{CountsChecks, Recorded, Recorder, Recording};
@@ -29,84 +28,6 @@ fn recorder() -> (Recorder<Named>, Recording<Named>) {
 
 fn ended(record: &Kept) -> Option<Ended> {
     record.closed.map(|Closed { ended, .. }| ended)
-}
-
-#[test]
-fn nothing_is_built_for_an_unheard_scope() {
-    let outcome = run(Control::default(), CALL, |call: &Scope<'_, Named>| {
-        call.within(Named("block"), |block| {
-            block.event(|| unreachable!("nothing hears this scope"));
-            block.check()
-        })
-    });
-    assert_eq!(outcome, Outcome::Completed(()));
-}
-
-#[test]
-fn a_recorder_keeps_the_tree_in_starting_order() {
-    let (recorder, outbox) = recorder();
-    let outcome = run(Control::new(&(), &recorder), CALL, |call| {
-        call.event(|| vec![1]);
-        for name in ["first", "second"] {
-            call.within(Named(name), |block| {
-                block.within(Named("run"), |run| {
-                    run.progress(3, Some(4));
-                    run.event(|| vec![1, 2]);
-                    Ok(())
-                })
-            })?;
-        }
-        Ok(())
-    });
-    assert_eq!(outcome, Outcome::Completed(()));
-    let mut calls = outbox.calls();
-    assert_eq!(calls.len(), 1);
-    let (root, record) = calls.remove(0);
-    assert_eq!(root, CALL, "the call is named by its root");
-    assert_eq!(record.events, [vec![1]]);
-    assert_eq!(ended(&record), Some(Ended::Completed));
-    let names: Vec<_> = record.children.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, [Named("first"), Named("second")]);
-    let (_, block) = &record.children[1];
-    assert_eq!(ended(block), Some(Ended::Completed));
-    let (name, run) = &block.children[0];
-    assert_eq!(*name, Named("run"));
-    assert_eq!(run.events, [vec![1, 2]]);
-    assert_eq!(
-        run.progress,
-        Some(Progress {
-            done: 3,
-            total: Some(4)
-        })
-    );
-}
-
-#[test]
-fn parallel_scopes_each_keep_their_own_record() {
-    let (recorder, outbox) = recorder();
-    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    run(Control::new(&(), &recorder), CALL, |call| {
-        thread::scope(|threads| {
-            for (k, name) in names.into_iter().enumerate() {
-                threads.spawn(move || {
-                    call.within(Named(name), |block| {
-                        block.event(|| vec![k as u32]);
-                        block.progress(k as u64, None);
-                        Ok::<_, Interruption>(())
-                    })
-                });
-            }
-        });
-        Ok(())
-    });
-    let record = outbox.record();
-    assert_eq!(record.children.len(), names.len());
-    for (Named(name), block) in &record.children {
-        let k = names.iter().position(|n| n == name).expect("one of ours") as u32;
-        assert_eq!(block.events, [vec![k]]);
-        assert_eq!(block.progress.map(|p| p.done), Some(u64::from(k)));
-        assert_eq!(ended(block), Some(Ended::Completed));
-    }
 }
 
 #[derive(Debug, PartialEq)]

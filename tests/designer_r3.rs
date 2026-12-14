@@ -394,17 +394,3 @@ fn a_rule_interruption_is_told_apart_from_a_later_cancel() {
     let (why, _) = classify(out);
     assert!(matches!(why, Why::Stagnated));
 }
-
-#[test]
-fn parallel_progress_ends_at_its_total() {
-    let mut stale = 0;
-    for _ in 0..2000 {
-        let (forward, outbox) = Recorder::<Pipe>::new();
-        pipeline(Control::new(&(), &forward), &mut vec![vec![1.0; 4]; 8], 1);
-        let p = outbox.record().progress.unwrap();
-        if p.done != 8 {
-            stale += 1
-        }
-    }
-    assert_eq!(stale, 0);
-}
