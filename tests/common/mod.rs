@@ -2,13 +2,51 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fmt::Debug;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use std::ops::ControlFlow;
+use inflight::{
+    Closed, Ended, Interrupt, Interrupting, Interruption, Listen, Opened, Progress, Reports, Within,
+};
 
-use inflight::{Closed, Interrupt, Interruption, Listen, Opened, Progress, Reports, Within};
+/// A scope named by its string, reporting numbered events: the vocabulary most tests need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named(pub &'static str);
+
+impl Reports for Named {
+    type Event = u64;
+    fn name(&self) -> &'static str {
+        self.0
+    }
+}
+
+/// The root most tests run their call under.
+pub const CALL: Named = Named("call");
+
+/// An algorithm's error: its own, or the interruption that cut it short.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    Bad,
+    Interrupted(Interruption),
+}
+
+impl From<Interruption> for Failure {
+    fn from(reason: Interruption) -> Self {
+        Failure::Interrupted(reason)
+    }
+}
+
+impl Interrupting for Failure {
+    fn interruption(&self) -> Option<Interruption> {
+        match self {
+            Failure::Interrupted(reason) => Some(*reason),
+            Failure::Bad => None,
+        }
+    }
+}
 
 /// What a [`Recorder`] sends; parent `0` is above the calls' roots.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +89,13 @@ impl<S: Reports> Default for Recorded<S> {
     }
 }
 
+impl<S: Reports> Recorded<S> {
+    /// How the scope ended, if it closed.
+    pub fn ended(&self) -> Option<Ended> {
+        self.closed.map(|closed| closed.ended)
+    }
+}
+
 impl<S: Reports> Recorder<S> {
     pub fn new() -> (Self, Recording<S>) {
         let (sender, receiver) = mpsc::channel();
@@ -73,15 +118,6 @@ impl<S: Reports> Recording<S> {
         Self::deliver(self.0.try_iter().collect(), deliver)
     }
 
-    /// As `drain`, waiting for each next message, until every recorder is dropped.
-    pub fn follow<E>(&self, mut deliver: impl FnMut(Message<S>) -> Result<(), E>) -> Result<(), E> {
-        while let Ok(first) = self.0.recv() {
-            let sent = std::iter::once(first).chain(self.0.try_iter()).collect();
-            Self::deliver(sent, &mut deliver)?;
-        }
-        Ok(())
-    }
-
     /// What was sent and not yet drained, as the one call's tree of scopes, from its root.
     pub fn record(&self) -> Recorded<S> {
         let mut calls = self.calls();
@@ -92,6 +128,30 @@ impl<S: Reports> Recording<S> {
     /// What was sent and not yet drained, as each call's root and tree, in the order they started.
     pub fn calls(&self) -> Vec<(S, Recorded<S>)> {
         self.tree().children
+    }
+
+    /// What was sent and not yet drained, as lines in the order sent: `open <scope>` and
+    /// `close <scope> <ended>`.
+    pub fn lines(&self) -> Vec<String>
+    where
+        S: Debug,
+    {
+        let mut scopes = HashMap::new();
+        let mut lines = Vec::new();
+        let Ok(()) = self.drain(|message| {
+            match message {
+                Message::Opened { id, scope, .. } => {
+                    lines.push(format!("open {scope:?}"));
+                    scopes.insert(id, scope);
+                }
+                Message::Closed { id, closed } => {
+                    lines.push(format!("close {:?} {:?}", scopes[&id], closed.ended))
+                }
+                Message::Progress { .. } | Message::Event { .. } => {}
+            }
+            Ok::<(), Infallible>(())
+        });
+        lines
     }
 
     fn tree(&self) -> Recorded<S> {
@@ -186,16 +246,6 @@ where
     }
 }
 
-/// An event that a caller's generic rules understand, whatever the algorithm calls it.
-pub trait Standard {
-    fn is_iteration(&self) -> bool {
-        false
-    }
-    fn residual(&self) -> Option<f64> {
-        None
-    }
-}
-
 /// Never interrupts; counts how often it is asked.
 #[derive(Debug, Default)]
 pub struct CountsChecks(AtomicU64);
@@ -210,5 +260,39 @@ impl Interrupt for CountsChecks {
     fn check(&self) -> ControlFlow<Interruption> {
         self.0.fetch_add(1, Ordering::Relaxed);
         ControlFlow::Continue(())
+    }
+}
+
+/// Never opens a child, so it hears every scope as one; keeps what it heard.
+#[derive(Debug, Default)]
+pub struct Tally {
+    events: AtomicU64,
+    closes: AtomicU64,
+    progress: Mutex<Vec<Progress>>,
+}
+
+impl Tally {
+    pub fn events(&self) -> u64 {
+        self.events.load(Ordering::Relaxed)
+    }
+    pub fn closes(&self) -> u64 {
+        self.closes.load(Ordering::Relaxed)
+    }
+    /// Every progress heard, in order, as `(done, total)`.
+    pub fn progress(&self) -> Vec<(u64, Option<u64>)> {
+        let progress = self.progress.lock().unwrap();
+        progress.iter().map(|p| (p.done, p.total)).collect()
+    }
+}
+
+impl<S: Reports> Listen<S> for Tally {
+    fn progress(&self, progress: Progress) {
+        self.progress.lock().unwrap().push(progress);
+    }
+    fn event(&self, _: &S::Event) {
+        self.events.fetch_add(1, Ordering::Relaxed);
+    }
+    fn closed(&self, _: Closed) {
+        self.closes.fetch_add(1, Ordering::Relaxed);
     }
 }
