@@ -5,6 +5,7 @@
 #![deny(missing_docs)]
 
 mod controls;
+mod listeners;
 mod observe;
 #[cfg(feature = "rayon")]
 pub mod parallel;
@@ -12,6 +13,7 @@ pub mod parallel;
 mod python;
 
 pub use controls::{Control, Deadline, Flag, Interrupt};
+pub use listeners::{Collect, Rule, Timings};
 pub use observe::{
     hear, run, run_fallible, try_run, Closed, Ended, Listen, Opened, Progress, Reports, Scope,
     Within,
@@ -29,7 +31,7 @@ pub enum Interruption {
     Deadline,
     /// The caller asked for it.
     Requested,
-    /// A caller's rule on what the call reports, by its name.
+    /// A caller's rule on what the call reports, by its name, such as a [`Rule`].
     Rule(&'static str),
 }
 
