@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** the inherent `Flag::check` and `Deadline::check`; `Interrupt::check` replaces them (#10).
 - **Breaking:** `Nest`: `Scope::nest` hands its body a `Control` (#10).
 
+### Fixed
+
+- Under `Threads::Count(n)`, `Schedule::map` and `Schedule::map_init` run as many tasks at once as rayon's halving can cut within `n`, each under its share of `n`: the halving had stopped at fewer where `n` doesn't divide the length (two of four for 2441 items) and, below twice the count, gave its tasks more than their share.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
