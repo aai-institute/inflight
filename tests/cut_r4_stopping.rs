@@ -1,33 +1,36 @@
-use inflight::{try_run, Flag, Outcome, Reports, Stop, Stopping};
+use inflight::{try_run, Control, Flag, Interrupting, Interruption, Outcome, Reports};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct A;
 impl Reports for A {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        "a"
+    }
 }
 
 #[derive(Debug)]
 enum Lossy {
     Own,
 }
-impl From<Stop> for Lossy {
-    fn from(_: Stop) -> Self {
+impl From<Interruption> for Lossy {
+    fn from(_: Interruption) -> Self {
         Lossy::Own
     }
 }
-impl Stopping for Lossy {
-    fn stop(&self) -> Option<Stop> {
+impl Interrupting for Lossy {
+    fn interruption(&self) -> Option<Interruption> {
         None
     }
 }
 
-// From<Stop> and stop() disagree: the call's stop would surface, silently, as the algorithm's own error.
+// From<Interruption> and interruption() disagree: the call's interruption would surface, silently, as the algorithm's own error.
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "Stopping"))]
-fn disagreeing_stopping_is_caught() {
+#[cfg_attr(debug_assertions, should_panic(expected = "Interrupting"))]
+fn disagreeing_interrupting_is_caught() {
     let flag = Flag::default();
-    flag.raise(Stop::Requested);
-    let result: Result<Outcome<()>, Lossy> = try_run(&flag, |call| {
+    flag.raise(Interruption::Requested);
+    let result: Result<Outcome<()>, Lossy> = try_run(Control::new(&flag, &()), A, |call| {
         call.within(A, |scope| {
             scope.check()?;
             Ok(())

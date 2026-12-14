@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-use inflight::{Closed, Observer, Opened, Progress, Reports, Within};
+use std::ops::ControlFlow;
 
-/// What a [`Recorder`] sends; scope `0` is the call itself.
+use inflight::{Closed, Interrupt, Interruption, Listen, Opened, Progress, Reports, Within};
+
+/// What a [`Recorder`] sends; parent `0` is above the calls' roots.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message<S: Reports> {
     Opened { id: u64, parent: u64, scope: S },
@@ -80,8 +82,19 @@ impl<S: Reports> Recording<S> {
         Ok(())
     }
 
-    /// What was sent and not yet drained, as the call's tree of scopes.
+    /// What was sent and not yet drained, as the one call's tree of scopes, from its root.
     pub fn record(&self) -> Recorded<S> {
+        let mut calls = self.calls();
+        assert_eq!(calls.len(), 1, "one call recorded");
+        calls.remove(0).1
+    }
+
+    /// What was sent and not yet drained, as each call's root and tree, in the order they started.
+    pub fn calls(&self) -> Vec<(S, Recorded<S>)> {
+        self.tree().children
+    }
+
+    fn tree(&self) -> Recorded<S> {
         let mut records: HashMap<u64, Recorded<S>> = HashMap::new();
         let mut opened: HashMap<u64, Vec<(u64, S)>> = HashMap::new();
         let Ok(()) = self.drain(|message| {
@@ -137,7 +150,7 @@ fn assemble<S: Reports>(
     record
 }
 
-impl<V: Reports, S: Within<V> + Send> Observer<V> for Recorder<S>
+impl<V: Reports, S: Within<V> + Send> Listen<V> for Recorder<S>
 where
     S::Event: Send,
 {
@@ -180,5 +193,22 @@ pub trait Standard {
     }
     fn residual(&self) -> Option<f64> {
         None
+    }
+}
+
+/// Never interrupts; counts how often it is asked.
+#[derive(Debug, Default)]
+pub struct CountsChecks(AtomicU64);
+
+impl CountsChecks {
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Interrupt for CountsChecks {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        ControlFlow::Continue(())
     }
 }

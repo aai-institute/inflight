@@ -1,20 +1,18 @@
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use inflight::{run, Closed, Observer, Opened, Progress, Reports, Stop};
+use inflight::{run, Closed, Control, Interrupt, Interruption, Listen, Opened, Progress, Reports};
 
 // A library owner's time-based Every: pass on progress at most once per `period`, per scope.
-struct Throttle<O> {
+struct Throttle<L> {
     period: Duration,
-    inner: O,
+    inner: L,
     last: Mutex<Option<Instant>>,
 }
 
-impl<S: Reports, O: Observer<S>> Observer<S> for Throttle<O> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.inner.check()
-    }
+impl<S: Reports, L: Listen<S>> Listen<S> for Throttle<L> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         // Must wrap whatever `inner` decided; Opened cannot be inspected.
         match inflight::hear(&self.inner, scope) {
@@ -38,18 +36,15 @@ impl<S: Reports, O: Observer<S>> Observer<S> for Throttle<O> {
     }
 }
 
-// A runtime-sized list, e.g. observers a user registered.
-struct Many<'a, S: Reports>(Vec<Box<dyn Observer<S> + 'a>>);
+// A runtime-sized list, e.g. listeners a user registered.
+struct Many<'a, S: Reports>(Vec<Box<dyn Listen<S> + 'a>>);
 
-impl<S: Reports> Observer<S> for Many<'_, S> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.0.iter().try_for_each(|o| o.check())
-    }
+impl<S: Reports> Listen<S> for Many<'_, S> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         let heard: Vec<_> = self
             .0
             .iter()
-            .filter_map(|o| inflight::hear(&**o, scope))
+            .filter_map(|l| inflight::hear(&**l, scope))
             .collect();
         match heard.is_empty() {
             true => Opened::Skip,
@@ -57,10 +52,19 @@ impl<S: Reports> Observer<S> for Many<'_, S> {
         }
     }
     fn progress(&self, progress: Progress) {
-        self.0.iter().for_each(|o| o.progress(progress))
+        self.0.iter().for_each(|l| l.progress(progress))
     }
     fn closed(&self, closed: Closed) {
-        self.0.iter().for_each(|o| o.closed(closed))
+        self.0.iter().for_each(|l| l.closed(closed))
+    }
+}
+
+// A runtime-sized list of rules, each asked in turn.
+struct Rules<'a>(Vec<Box<dyn Interrupt + 'a>>);
+
+impl Interrupt for Rules<'_> {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.0.iter().try_for_each(|r| r.check())
     }
 }
 
@@ -68,47 +72,61 @@ impl<S: Reports> Observer<S> for Many<'_, S> {
 struct Named;
 impl Reports for Named {
     type Event = ();
+    fn name(&self) -> &'static str {
+        "named"
+    }
 }
 
-struct Counting(std::sync::atomic::AtomicU64);
-impl<S: Reports> Observer<S> for Counting {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+#[derive(Default)]
+struct Counting(AtomicU64);
+impl Interrupt for Counting {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.0.fetch_add(1, Relaxed);
         ControlFlow::Continue(())
     }
-    fn open(&self, _: &S) -> Opened<'_, S> {
-        Opened::Skip
+}
+
+#[derive(Default)]
+struct Closes(AtomicU64);
+impl<S: Reports> Listen<S> for Closes {
+    fn closed(&self, _: Closed) {
+        self.0.fetch_add(1, Relaxed);
     }
 }
 
 #[test]
-fn workaround_asks_a_rule_once_per_safe_point() {
-    let rule = Counting(Default::default());
+fn a_wrapped_listener_hears_every_scope_and_the_rule_is_asked_once_per_safe_point() {
+    let rule = Counting::default();
+    let closes = Closes::default();
     let t = Throttle {
         period: Duration::ZERO,
-        inner: &rule,
+        inner: &closes,
         last: Mutex::new(None),
     };
-    let _ = run(&t, |call: &inflight::Scope<'_, Named>| {
+    let _ = run(Control::new(&rule, &t), Named, |call| {
         call.within(Named, |a| a.within(Named, |b| b.check()))
     });
     assert_eq!(rule.0.into_inner(), 1, "one safe point");
+    assert_eq!(closes.0.into_inner(), 3, "the root and two scopes");
 }
 
 #[test]
-fn a_runtime_list_asks_each_rule_once_per_safe_point() {
-    let (a, b) = (Counting(Default::default()), Counting(Default::default()));
+fn runtime_lists_ask_each_rule_once_and_tell_each_listener_once() {
+    let (a, b) = (Counting::default(), Counting::default());
+    let (x, y) = (Closes::default(), Closes::default());
+    let rules = Rules(vec![Box::new(&a), Box::new(&b)]);
     let many = Many(vec![
-        Box::new(&a),
+        Box::new(&x),
         Box::new(Throttle {
             period: Duration::ZERO,
-            inner: &b,
+            inner: &y,
             last: Mutex::new(None),
         }),
     ]);
-    let _ = run(&many, |call: &inflight::Scope<'_, Named>| {
-        call.within(Named, |x| x.within(Named, |y| y.check()))
+    let _ = run(Control::new(&rules, &many), Named, |call| {
+        call.within(Named, |p| p.within(Named, |q| q.check()))
     });
-    drop(many);
+    drop((rules, many));
     assert_eq!((a.0.into_inner(), b.0.into_inner()), (1, 1));
+    assert_eq!((x.0.into_inner(), y.0.into_inner()), (3, 3));
 }

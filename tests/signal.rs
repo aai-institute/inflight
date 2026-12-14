@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 
+use inflight::Interrupt;
+
 fn main() {
     Python::initialize();
     Python::attach(|py| {
@@ -58,7 +60,7 @@ fn main() {
         let err = own.expect_err("the work's exception is raised");
         assert!(err.is_instance_of::<PyValueError>(py), "{err}");
 
-        // A raising wake stops `work` and its exception is raised.
+        // A raising wake interrupts `work` and its exception is raised.
         let (started, stopped) = (Instant::now(), AtomicBool::new(false));
         let raised = inflight::interruptible_with(
             py,
@@ -81,7 +83,7 @@ fn main() {
         assert!(err.is_instance_of::<PyValueError>(py), "{err}");
         assert!(
             stopped.load(Ordering::Relaxed),
-            "the wake's error stopped the work"
+            "the wake's error interrupted the work"
         );
     });
 }

@@ -1,17 +1,24 @@
 use std::thread;
 
-use inflight::{run, try_run, Flag, Observer, Outcome, Reports, Stop, Within};
+use inflight::{run, try_run, Control, Flag, Interruption, Outcome, Reports, Within};
 mod common;
 use common::{Recorded, Recorder};
 
-// --- (1) a resumable solver: the iterate must come back on a stop ---
+// --- (1) a resumable solver: the iterate must come back on an interruption ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SolveScope {
+    Call,
     Solve,
 }
 impl Reports for SolveScope {
     type Event = u64;
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Solve => "solve",
+        }
+    }
 }
 
 fn step(x: &mut [f64]) {
@@ -24,9 +31,9 @@ fn step(x: &mut [f64]) {
 fn solve_today(
     mut x: Vec<f64>,
     iterations: u64,
-    observer: &dyn Observer<SolveScope>,
+    control: Control<'_, SolveScope>,
 ) -> Outcome<Vec<f64>, Vec<f64>> {
-    let outcome = run(observer, |call| {
+    let outcome = run(control, SolveScope::Call, |call| {
         call.within(SolveScope::Solve, |solve| {
             for k in 0..iterations {
                 step(&mut x);
@@ -38,7 +45,7 @@ fn solve_today(
     });
     match outcome {
         Outcome::Completed(()) => Outcome::Completed(x),
-        Outcome::Stopped { reason, .. } => Outcome::Stopped { reason, residue: x },
+        Outcome::Interrupted { reason, .. } => Outcome::Interrupted { reason, residue: x },
     }
 }
 
@@ -46,9 +53,9 @@ fn solve_today(
 fn solve(
     mut x: Vec<f64>,
     iterations: u64,
-    observer: &dyn Observer<SolveScope>,
+    control: Control<'_, SolveScope>,
 ) -> Outcome<Vec<f64>, Vec<f64>> {
-    run(observer, |call| {
+    run(control, SolveScope::Call, |call| {
         call.within(SolveScope::Solve, |solve| {
             for k in 0..iterations {
                 step(&mut x);
@@ -64,31 +71,32 @@ fn solve(
 #[test]
 fn a_solver_holding_its_state_resumes_from_its_residue() {
     let flag = Flag::new();
-    flag.raise(Stop::Requested);
-    let Outcome::Stopped { residue, .. } = solve(vec![1.0; 3], 50, &flag) else {
+    flag.raise(Interruption::Requested);
+    let Outcome::Interrupted { residue, .. } = solve(vec![1.0; 3], 50, Control::new(&flag, &()))
+    else {
         panic!("raised")
     };
     assert_eq!(
-        Outcome::Stopped {
-            reason: Stop::Requested,
+        Outcome::Interrupted {
+            reason: Interruption::Requested,
             residue: residue.clone()
         },
-        solve_today(vec![1.0; 3], 50, &flag)
+        solve_today(vec![1.0; 3], 50, Control::new(&flag, &()))
     );
-    let done = solve(residue, 50, &());
+    let done = solve(residue, 50, Control::default());
     assert!((done.completed().unwrap()[0] - 2f64.sqrt()).abs() < 1e-12);
 }
 
 #[test]
 fn a_resumable_solver_resumes_from_its_residue() {
     let flag = Flag::new();
-    flag.raise(Stop::Requested);
-    let stopped = solve_today(vec![1.0; 3], 50, &flag);
-    let Outcome::Stopped { residue, .. } = stopped else {
+    flag.raise(Interruption::Requested);
+    let stopped = solve_today(vec![1.0; 3], 50, Control::new(&flag, &()));
+    let Outcome::Interrupted { residue, .. } = stopped else {
         panic!("raised")
     };
     assert_ne!(residue, vec![1.0; 3], "one step ran before the check");
-    let done = solve_today(residue, 50, &());
+    let done = solve_today(residue, 50, Control::default());
     assert!((done.completed().unwrap()[0] - 2f64.sqrt()).abs() < 1e-12);
 }
 
@@ -97,7 +105,7 @@ fn a_resumable_solver_resumes_from_its_residue() {
 #[test]
 fn blocks_open_scopes_from_several_threads() {
     let (recorder, outbox) = Recorder::<SolveScope>::new();
-    let outcome = run(&recorder, |call| {
+    let outcome = run(Control::new(&(), &recorder), SolveScope::Call, |call| {
         thread::scope(|threads| {
             let handles: Vec<_> = (0..4u64)
                 .map(|k| {
@@ -121,11 +129,17 @@ fn blocks_open_scopes_from_several_threads() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outer {
-    Phase,
+    Call,
     Inner,
 }
 impl Reports for Outer {
     type Event = OuterEvent;
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Inner => "inner",
+        }
+    }
 }
 #[derive(Debug)]
 struct OuterEvent;
@@ -141,16 +155,16 @@ impl Within<SolveScope> for Outer {
 #[derive(Debug, PartialEq)]
 enum InnerError {
     Diverged,
-    Stopped(Stop),
+    Interrupted(Interruption),
 }
-impl From<Stop> for InnerError {
-    fn from(stop: Stop) -> Self {
-        Self::Stopped(stop)
+impl From<Interruption> for InnerError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
 
-fn inner(n: u64, observer: &dyn Observer<SolveScope>) -> Result<Outcome<u64>, InnerError> {
-    try_run(observer, |call| {
+fn inner(n: u64, control: Control<'_, SolveScope>) -> Result<Outcome<u64>, InnerError> {
+    try_run(control, SolveScope::Call, |call| {
         call.within(SolveScope::Solve, |solve| {
             for k in 0..n {
                 solve.event(|| k);
@@ -167,19 +181,19 @@ fn inner(n: u64, observer: &dyn Observer<SolveScope>) -> Result<Outcome<u64>, In
 #[derive(Debug, PartialEq)]
 enum OuterError {
     Inner(InnerError),
-    Stopped(Stop),
+    Interrupted(Interruption),
 }
-impl From<Stop> for OuterError {
-    fn from(stop: Stop) -> Self {
-        Self::Stopped(stop)
+impl From<Interruption> for OuterError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
 
-// Today: an inner outcome is matched by hand to carry its stop out.
-fn outer_today(observer: &dyn Observer<Outer>) -> Result<Outcome<u64>, OuterError> {
-    try_run(observer, |call| {
+// Today: an inner outcome is matched by hand to carry its interruption out.
+fn outer_today(control: Control<'_, Outer>) -> Result<Outcome<u64>, OuterError> {
+    try_run(control, Outer::Call, |call| {
         let n = call
-            .nest(Outer::Phase, |n| inner(3, n))
+            .nest(|n| inner(3, n))
             .map_err(OuterError::Inner)?
             .into_result()?;
         call.check()?;
@@ -188,34 +202,37 @@ fn outer_today(observer: &dyn Observer<Outer>) -> Result<Outcome<u64>, OuterErro
 }
 
 #[test]
-fn an_inner_stop_stops_the_outer_call() {
+fn an_inner_interruption_interrupts_the_outer_call() {
     let flag = Flag::new();
-    flag.raise(Stop::Requested);
-    let outcome = outer_today(&flag).unwrap();
+    flag.raise(Interruption::Requested);
+    let outcome = outer_today(Control::new(&flag, &())).unwrap();
     assert!(matches!(
         outcome,
-        Outcome::Stopped {
-            reason: Stop::Requested,
+        Outcome::Interrupted {
+            reason: Interruption::Requested,
             ..
         }
     ));
-    assert_eq!(outer_today(&()).unwrap(), Outcome::Completed(3));
+    assert_eq!(
+        outer_today(Control::default()).unwrap(),
+        Outcome::Completed(3)
+    );
 }
 
-impl inflight::Stopping for InnerError {
-    fn stop(&self) -> Option<Stop> {
+impl inflight::Interrupting for InnerError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(stop) => Some(*stop),
+            Self::Interrupted(reason) => Some(*reason),
             Self::Diverged => None,
         }
     }
 }
 
-impl inflight::Stopping for OuterError {
-    fn stop(&self) -> Option<Stop> {
+impl inflight::Interrupting for OuterError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(stop) => Some(*stop),
-            Self::Inner(error) => error.stop(),
+            Self::Interrupted(reason) => Some(*reason),
+            Self::Inner(error) => error.interruption(),
         }
     }
 }

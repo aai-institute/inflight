@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use inflight::{
-    run, try_run, Closed, Flag, Observer, Opened, Outcome, Progress, Reports, Scope, Stop, Stopping,
+    run, try_run, Closed, Control, Flag, Interrupt, Interrupting, Interruption, Listen, Opened,
+    Outcome, Progress, Reports, Scope,
 };
 
 // ---------- designer: 0/1 knapsack branch-and-bound, dynamic tree of scopes ----------
@@ -24,6 +25,12 @@ pub enum BnbEvent {
 }
 impl Reports for Bnb {
     type Event = BnbEvent;
+    fn name(&self) -> &'static str {
+        match self {
+            Bnb::Search => "search",
+            Bnb::Subtree { .. } => "subtree",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,17 +47,17 @@ pub struct Best {
 #[derive(Debug, PartialEq)]
 pub enum KnapsackError {
     NegativeWeight(usize),
-    Stopped(Stop),
+    Interrupted(Interruption),
 }
-impl From<Stop> for KnapsackError {
-    fn from(s: Stop) -> Self {
-        Self::Stopped(s)
+impl From<Interruption> for KnapsackError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
-impl Stopping for KnapsackError {
-    fn stop(&self) -> Option<Stop> {
+impl Interrupting for KnapsackError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(s) => Some(*s),
+            Self::Interrupted(reason) => Some(*reason),
             _ => None,
         }
     }
@@ -73,7 +80,13 @@ impl Search<'_> {
                 .map(|i| i.value)
                 .sum::<f64>()
     }
-    fn branch(&mut self, at: &Scope<'_, Bnb>, k: usize, room: f64, value: f64) -> Result<(), Stop> {
+    fn branch(
+        &mut self,
+        at: &Scope<'_, Bnb>,
+        k: usize,
+        room: f64,
+        value: f64,
+    ) -> Result<(), Interruption> {
         at.check()?;
         at.advance(1, None);
         if value > self.best.value {
@@ -119,11 +132,11 @@ impl Search<'_> {
     }
 }
 
-/// Stable public entry point: optimum when completed, the incumbent when stopped.
+/// Stable public entry point: optimum when completed, the incumbent when interrupted.
 pub fn knapsack(
     items: &[Item],
     capacity: f64,
-    observer: &dyn Observer<Bnb>,
+    control: Control<'_, Bnb>,
 ) -> Result<Outcome<Best, Best>, KnapsackError> {
     if let Some(k) = items.iter().position(|i| i.weight < 0.0) {
         return Err(KnapsackError::NegativeWeight(k));
@@ -133,17 +146,15 @@ pub fn knapsack(
         best: Best::default(),
         taken: Vec::new(),
     };
-    let outcome = try_run(observer, |call| {
-        call.within(Bnb::Search, |s| {
-            search
-                .branch(s, 0, capacity, 0.0)
-                .map_err(KnapsackError::from)
-        })
+    let outcome = try_run(control, Bnb::Search, |s| {
+        search
+            .branch(s, 0, capacity, 0.0)
+            .map_err(KnapsackError::from)
     })?;
     Ok(outcome.holding(search.best))
 }
 
-// ---------- designer: resumable Monte-Carlo with checkpoints, no scopes ----------
+// ---------- designer: resumable Monte-Carlo with checkpoints, one scope ----------
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sampler {
     pub seed: u64,
@@ -155,9 +166,14 @@ pub enum McEvent {
     Checkpoint(Sampler),
 }
 #[derive(Clone, Debug, PartialEq)]
-pub enum Mc {}
+pub enum Mc {
+    Sample,
+}
 impl Reports for Mc {
     type Event = McEvent;
+    fn name(&self) -> &'static str {
+        "sample"
+    }
 }
 
 fn next(seed: &mut u64) -> f64 {
@@ -170,9 +186,9 @@ fn next(seed: &mut u64) -> f64 {
 pub fn estimate_pi(
     mut state: Sampler,
     samples: u64,
-    observer: &dyn Observer<Mc>,
+    control: Control<'_, Mc>,
 ) -> Outcome<f64, Sampler> {
-    run(observer, |call| {
+    run(control, Mc::Sample, |call| {
         while state.n < samples {
             if state.n % 1000 == 0 {
                 call.check()?;
@@ -204,7 +220,7 @@ impl<'w, W: Write + Send> JsonLines<'w, W> {
         let _ = writeln!(self.out.lock().unwrap(), "{{\"id\":{},{what}}}", self.id);
     }
 }
-impl<S: Reports + Debug, W: Write + Send> Observer<S> for JsonLines<'_, W>
+impl<S: Reports + Debug, W: Write + Send> Listen<S> for JsonLines<'_, W>
 where
     S::Event: Debug,
 {
@@ -232,13 +248,14 @@ where
     }
 }
 
-// ---------- owner: stop after `window` without progress in any scope ----------
+// ---------- owner: interrupt after `window` without progress in any scope ----------
+// Pass it as both halves of the control: it hears progress and decides at safe points.
 pub struct Stall {
     window: Duration,
     last: Mutex<Instant>,
 }
 impl Stall {
-    pub const STOP: Stop = Stop::Rule("stalled");
+    pub const STOP: Interruption = Interruption::Rule("stalled");
     pub fn new(window: Duration) -> Self {
         Self {
             window,
@@ -246,13 +263,15 @@ impl Stall {
         }
     }
 }
-impl<S: Reports> Observer<S> for Stall {
-    fn check(&self) -> ControlFlow<Stop> {
+impl Interrupt for Stall {
+    fn check(&self) -> ControlFlow<Interruption> {
         match self.last.lock().unwrap().elapsed() > self.window {
             true => ControlFlow::Break(Self::STOP),
             false => ControlFlow::Continue(()),
         }
     }
+}
+impl<S: Reports> Listen<S> for Stall {
     fn progress(&self, _: Progress) {
         *self.last.lock().unwrap() = Instant::now();
     }
@@ -273,7 +292,7 @@ fn knapsack_completes_and_logs_a_tree() {
     let out = Mutex::new(Vec::new());
     let ids = AtomicU64::new(0);
     let log = JsonLines::new(&out, &ids);
-    let outcome = knapsack(&items(), 20.0, &log).unwrap();
+    let outcome = knapsack(&items(), 20.0, Control::new(&(), &log)).unwrap();
     let best = outcome.completed().unwrap();
     assert!(best.value > 0.0);
     let text = String::from_utf8(out.into_inner().unwrap()).unwrap();
@@ -281,14 +300,14 @@ fn knapsack_completes_and_logs_a_tree() {
 }
 
 #[test]
-fn knapsack_stops_with_incumbent_from_a_flag() {
+fn knapsack_is_interrupted_with_incumbent_from_a_flag() {
     let flag = Flag::new();
-    flag.raise(Stop::Requested);
-    let outcome = knapsack(&items(), 20.0, &flag).unwrap();
+    flag.raise(Interruption::Requested);
+    let outcome = knapsack(&items(), 20.0, Control::new(&flag, &())).unwrap();
     assert!(matches!(
         outcome,
-        Outcome::Stopped {
-            reason: Stop::Requested,
+        Outcome::Interrupted {
+            reason: Interruption::Requested,
             ..
         }
     ));
@@ -299,7 +318,7 @@ fn knapsack_stops_with_incumbent_from_a_flag() {
                 weight: -1.0
             }],
             1.0,
-            &()
+            Control::default()
         ),
         Err(KnapsackError::NegativeWeight(0))
     );
@@ -309,12 +328,13 @@ fn knapsack_stops_with_incumbent_from_a_flag() {
 fn stall_and_logger_compose() {
     let out = Mutex::new(Vec::new());
     let ids = AtomicU64::new(0);
-    let both = (Stall::new(Duration::ZERO), JsonLines::new(&out, &ids));
+    let stall = Stall::new(Duration::ZERO);
+    let both = (&stall, JsonLines::new(&out, &ids));
     std::thread::sleep(Duration::from_millis(2));
-    let outcome = knapsack(&items(), 20.0, &both).unwrap();
+    let outcome = knapsack(&items(), 20.0, Control::new(&stall, &both)).unwrap();
     assert!(matches!(
         outcome,
-        Outcome::Stopped {
+        Outcome::Interrupted {
             reason: Stall::STOP,
             ..
         }
@@ -330,20 +350,26 @@ fn monte_carlo_resumes_from_its_residue() {
     };
     let calls = AtomicU64::new(0);
     struct StopAt<'a>(&'a AtomicU64, u64);
-    impl Observer<Mc> for StopAt<'_> {
-        fn check(&self) -> ControlFlow<Stop> {
+    impl Interrupt for StopAt<'_> {
+        fn check(&self) -> ControlFlow<Interruption> {
             match self.0.fetch_add(1, Ordering::Relaxed) >= self.1 {
-                true => ControlFlow::Break(Stop::Requested),
+                true => ControlFlow::Break(Interruption::Requested),
                 false => ControlFlow::Continue(()),
             }
         }
     }
-    let Outcome::Stopped { residue, .. } = estimate_pi(start.clone(), 100_000, &StopAt(&calls, 30))
+    let stop_at = StopAt(&calls, 30);
+    let Outcome::Interrupted { residue, .. } =
+        estimate_pi(start.clone(), 100_000, Control::new(&stop_at, &()))
     else {
-        panic!("should stop")
+        panic!("should be interrupted")
     };
     assert_eq!(residue.n, 30_000);
-    let resumed = estimate_pi(residue, 100_000, &()).completed().unwrap();
-    let straight = estimate_pi(start, 100_000, &()).completed().unwrap();
+    let resumed = estimate_pi(residue, 100_000, Control::default())
+        .completed()
+        .unwrap();
+    let straight = estimate_pi(start, 100_000, Control::default())
+        .completed()
+        .unwrap();
     assert_eq!(resumed, straight);
 }
