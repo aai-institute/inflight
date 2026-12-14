@@ -1,18 +1,21 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 use pyo3::exceptions::{PyInterruptedError, PyKeyboardInterrupt, PyTimeoutError, PyValueError};
 use pyo3::{Bound, Py, PyAny, PyErr, PyResult, Python};
 
-use crate::{Closed, Deadline, Ended, Flag, Observer, Opened, Progress, Reports, Stop};
+use crate::observe::lock;
+use crate::{
+    Closed, Deadline, Ended, Flag, Interrupt, Interruption, Listen, Opened, Progress, Reports,
+};
 
 /// How long a signal may wait for the main thread to notice it.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
-/// Runs `work` beside the main thread with the GIL released; an exception from a signal handler stops it.
+/// Runs `work` beside the main thread with the GIL released; an exception from a signal handler interrupts it.
 ///
 /// # Errors
 /// The signal handler's exception, else `work`'s error.
@@ -23,7 +26,7 @@ pub fn interruptible<T: Send>(
     interruptible_with(py, |_| Ok(()), work)
 }
 
-/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error stops `work` too.
+/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too.
 ///
 /// # Errors
 /// The signal handler's or `on_wake`'s exception, else `work`'s error.
@@ -32,10 +35,10 @@ pub fn interruptible_with<T: Send>(
     mut on_wake: impl FnMut(Python<'_>) -> PyResult<()>,
     work: impl FnOnce(&Flag) -> PyResult<T> + Send,
 ) -> PyResult<T> {
-    let (stop, done, main) = (Flag::new(), AtomicBool::new(false), thread::current());
+    let (flag, done, main) = (Flag::new(), AtomicBool::new(false), thread::current());
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let result = work(&stop);
+            let result = work(&flag);
             done.store(true, Ordering::Release);
             main.unpark();
             result
@@ -47,10 +50,10 @@ pub fn interruptible_with<T: Send>(
             if raised.is_ok() {
                 raised = match py.check_signals() {
                     Err(signal) => {
-                        stop.raise(Stop::Signal);
+                        flag.raise(Interruption::Signal);
                         Err(signal)
                     }
-                    Ok(()) => on_wake(py).inspect_err(|_| stop.raise(Stop::Requested)),
+                    Ok(()) => on_wake(py).inspect_err(|_| flag.raise(Interruption::Requested)),
                 };
             }
             if finished {
@@ -65,22 +68,22 @@ pub fn interruptible_with<T: Send>(
     })
 }
 
-impl From<Stop> for PyErr {
-    fn from(stop: Stop) -> Self {
-        match stop {
-            Stop::Signal => PyKeyboardInterrupt::new_err("stopped by a signal"),
-            Stop::Deadline => PyTimeoutError::new_err("stopped at its deadline"),
-            Stop::Requested => PyInterruptedError::new_err("stopped on request"),
-            Stop::Rule(rule) => PyInterruptedError::new_err(format!("stopped by its {rule}")),
+impl From<Interruption> for PyErr {
+    fn from(reason: Interruption) -> Self {
+        match reason {
+            Interruption::Signal => PyKeyboardInterrupt::new_err("interrupted by a signal"),
+            Interruption::Deadline => PyTimeoutError::new_err("interrupted at its deadline"),
+            Interruption::Requested => PyInterruptedError::new_err("interrupted on request"),
+            Interruption::Rule(rule) => {
+                PyInterruptedError::new_err(format!("interrupted by its {rule}"))
+            }
         }
     }
 }
 
-/// The limit a Python caller set on one call, as `timeout` seconds; stops any algorithm.
+/// The limit a Python caller set on one call, as `timeout` seconds; interrupts any algorithm.
 #[derive(Debug)]
-pub struct Limits {
-    deadline: Option<Deadline>,
-}
+pub struct Limits(Deadline);
 
 impl Limits {
     /// A deadline `timeout` seconds from now; none without a timeout.
@@ -99,19 +102,13 @@ impl Limits {
                     })
             })
             .transpose()?;
-        Ok(Self { deadline })
+        Ok(Self(deadline.unwrap_or(Deadline::NEVER)))
     }
 }
 
-impl<S: Reports> Observer<S> for Limits {
-    fn check(&self) -> ControlFlow<Stop> {
-        match &self.deadline {
-            Some(deadline) => deadline.check(),
-            None => ControlFlow::Continue(()),
-        }
-    }
-    fn open(&self, _: &S) -> Opened<'_, S> {
-        Opened::Skip
+impl Interrupt for Limits {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.0.check()
     }
 }
 
@@ -120,6 +117,7 @@ pub struct ProgressCallback<S> {
     callback: Option<Py<PyAny>>,
     // Which scopes add up; `None` reports the call's own progress.
     counted: Option<fn(&S) -> bool>,
+    // A slot per summed scope; the call's own progress is the one slot.
     seen: Mutex<Vec<Progress>>,
     moved: AtomicBool,
 }
@@ -130,7 +128,10 @@ impl<S: Reports> ProgressCallback<S> {
         Self {
             callback: callback.map(Bound::unbind),
             counted: None,
-            seen: Mutex::new(Vec::new()),
+            seen: Mutex::new(vec![Progress {
+                done: 0,
+                total: None,
+            }]),
             moved: AtomicBool::new(false),
         }
     }
@@ -139,6 +140,7 @@ impl<S: Reports> ProgressCallback<S> {
     pub fn summing(callback: Option<Bound<'_, PyAny>>, counted: fn(&S) -> bool) -> Self {
         Self {
             counted: Some(counted),
+            seen: Mutex::new(Vec::new()),
             ..Self::new(callback)
         }
     }
@@ -157,7 +159,7 @@ impl<S: Reports> ProgressCallback<S> {
         let (done, total) = {
             let seen = lock(&self.seen);
             match self.counted {
-                None => seen.first().map_or((0, None), |p| (p.done, p.total)),
+                None => (seen[0].done, seen[0].total),
                 Some(_) => seen.iter().fold((0, Some(0)), |(done, total), p| {
                     (done + p.done, total.map(|t| t + p.total.unwrap_or(p.done)))
                 }),
@@ -171,6 +173,7 @@ impl<S: Reports> ProgressCallback<S> {
         self.moved.store(true, Ordering::Release);
     }
 
+    // A scope below the call's root: counted if picked, else only looked through.
     fn open_below(&self, scope: &S) -> Opened<'_, S> {
         match self.counted {
             Some(counted) if counted(scope) => {
@@ -198,25 +201,17 @@ impl<S> std::fmt::Debug for ProgressCallback<S> {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl<S: Reports> Observer<S> for ProgressCallback<S> {
-    fn open(&self, scope: &S) -> Opened<'_, S> {
-        match self.callback {
-            Some(_) => self.open_below(scope),
-            None => Opened::Skip,
-        }
-    }
-    fn progress(&self, progress: Progress) {
-        if self.callback.is_some() && self.counted.is_none() {
-            let mut seen = lock(&self.seen);
-            match seen.first_mut() {
-                Some(first) => *first = progress,
-                None => seen.push(progress),
-            }
-            self.moved.store(true, Ordering::Release);
+// Asked only for a call's root: the scopes inside it open through the child it returns. A root is
+// never summed, and every call it hears reports its own progress into the one slot `report` reads.
+impl<S: Reports> Listen<S> for ProgressCallback<S> {
+    fn open(&self, _root: &S) -> Opened<'_, S> {
+        match (&self.callback, self.counted) {
+            (None, _) => Opened::Skip,
+            (Some(_), None) => Opened::With(Box::new(Counted {
+                owner: self,
+                slot: 0,
+            })),
+            (Some(_), Some(_)) => Opened::With(Box::new(Below(self))),
         }
     }
 }
@@ -224,7 +219,7 @@ impl<S: Reports> Observer<S> for ProgressCallback<S> {
 // A scope between the call and the counted ones: it only looks further down.
 struct Below<'p, S>(&'p ProgressCallback<S>);
 
-impl<S: Reports> Observer<S> for Below<'_, S> {
+impl<S: Reports> Listen<S> for Below<'_, S> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         self.0.open_below(scope)
     }
@@ -236,15 +231,16 @@ struct Counted<'p, S> {
     slot: usize,
 }
 
-impl<S: Reports> Observer<S> for Counted<'_, S> {
+impl<S: Reports> Listen<S> for Counted<'_, S> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         self.owner.open_below(scope)
     }
     fn progress(&self, progress: Progress) {
         self.owner.set(self.slot, progress);
     }
+    // A summed scope that completes counts as done; the call's own progress stands as reported.
     fn closed(&self, closed: Closed) {
-        if closed.ended == Ended::Completed {
+        if closed.ended == Ended::Completed && self.owner.counted.is_some() {
             let seen = lock(&self.owner.seen)[self.slot];
             if let Some(total) = seen.total {
                 self.owner.set(

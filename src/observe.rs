@@ -1,18 +1,23 @@
 use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{Deadline, Flag, Interrupted, Outcome, Stop, Stopping};
+use crate::controls::{Control, Interrupt};
+use crate::{Halt, Interrupting, Interruption, Outcome};
 
 /// An algorithm's scopes, and the events that happen inside them.
 pub trait Reports: 'static {
     /// What happens inside a scope.
     type Event;
+    /// The scope's name, the same for every scope of its kind, such as `"sweep"` for every
+    /// `Sweep { block }`.
+    fn name(&self) -> &'static str;
 }
 
-/// A vocabulary that reads another's scopes and events as its own; an event read as `None` is dropped.
+/// A vocabulary that reads another's scopes and events as its own; an event read as `None` is
+/// dropped.
 pub trait Within<I: Reports>: Reports {
     /// The inner scope as one of this vocabulary.
     fn scope(inner: &I) -> Self;
@@ -33,11 +38,6 @@ where
     }
 }
 
-/// No scopes and no events: a call that only checks, and may report its progress.
-impl Reports for std::convert::Infallible {
-    type Event = Self;
-}
-
 /// How far a scope has got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
@@ -52,31 +52,29 @@ pub struct Progress {
 pub enum Ended {
     /// It ran to the end.
     Completed,
-    /// The call stopped while it ran.
-    Stopped(Stop),
-    /// It returned an error without a stop.
+    /// Its call was interrupted while it ran; for a twin, the nested call (see [`Scope::nest`]).
+    Interrupted(Interruption),
+    /// It returned an error without an interruption.
     Failed,
     /// A panic unwound through it.
     Unwound,
 }
 
-/// A scope's end, as its observer hears of it.
+/// A scope's end, as its listener hears of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Closed {
+    /// The scope's [`Reports::name`].
+    pub name: &'static str,
     /// How it ended.
     pub ended: Ended,
     /// From its start to its end.
     pub elapsed: Duration,
 }
 
-/// Hears what an algorithm reports and may stop it at its safe points; every method has a default.
-pub trait Observer<S: Reports>: Sync {
-    /// Asked at each safe point; `Break` stops the call there.
-    fn check(&self) -> ControlFlow<Stop> {
-        ControlFlow::Continue(())
-    }
-
-    /// What hears a scope that starts inside this one.
+/// Hears what an algorithm reports; it can never interrupt it. Every method has a default.
+pub trait Listen<S: Reports>: Sync {
+    /// What hears a scope that starts: the call's root, asked of the listener the caller passed,
+    /// or a scope inside the one this listener hears.
     fn open(&self, _scope: &S) -> Opened<'_, S> {
         Opened::Same
     }
@@ -91,65 +89,44 @@ pub trait Observer<S: Reports>: Sync {
     fn closed(&self, _closed: Closed) {}
 }
 
-/// What [`Observer::open`] decides for a scope that starts.
+/// What [`Listen::open`] decides for a scope that starts.
 pub enum Opened<'o, S: Reports> {
-    /// This observer hears the scope, as it hears its parent.
+    /// This listener hears the scope, as it hears its parent.
     Same,
-    /// Nothing of this observer hears the scope or anything inside it; its `check` is still asked.
+    /// Nothing of this listener hears the scope or anything inside it.
     Skip,
     /// This child hears the scope and everything inside it.
-    With(Box<dyn Observer<S> + 'o>),
+    With(Box<dyn Listen<S> + 'o>),
 }
 
 impl<'o, S: Reports> Opened<'o, S> {
-    fn heard_by<O: Observer<S> + ?Sized>(
-        self,
-        observer: &'o O,
-    ) -> Option<Box<dyn Observer<S> + 'o>> {
+    fn heard_by<L: Listen<S> + ?Sized>(self, listener: &'o L) -> Option<Box<dyn Listen<S> + 'o>> {
         match self {
-            Self::Same => Some(Box::new(Hears(observer))),
+            Self::Same => Some(Box::new(listener)),
             Self::Skip => None,
             Self::With(child) => Some(child),
         }
     }
 }
 
-/// What hears a scope that starts inside the one `observer` hears, as `observer` decides; its check stays with `observer` unless it chose a child.
-pub fn hear<'o, S: Reports, O: Observer<S> + ?Sized>(
-    observer: &'o O,
+/// What hears a scope that starts inside the one `listener` hears, as `listener` decides.
+pub fn hear<'o, S: Reports, L: Listen<S> + ?Sized>(
+    listener: &'o L,
     scope: &S,
-) -> Option<Box<dyn Observer<S> + 'o>> {
-    observer.open(scope).heard_by(observer)
+) -> Option<Box<dyn Listen<S> + 'o>> {
+    listener.open(scope).heard_by(listener)
 }
 
-/// Ignores everything and never stops.
-impl<S: Reports> Observer<S> for () {
+/// Hears nothing.
+impl<S: Reports> Listen<S> for () {
     fn open(&self, _: &S) -> Opened<'_, S> {
         Opened::Skip
     }
 }
 
-macro_rules! checks_only {
-    ($($control:ty),* $(,)?) => {$(
-        impl<S: Reports> Observer<S> for $control {
-            fn check(&self) -> ControlFlow<Stop> {
-                <$control>::check(self)
-            }
-            fn open(&self, _: &S) -> Opened<'_, S> {
-                Opened::Skip
-            }
-        }
-    )*};
-}
-
-checks_only!(Flag, Deadline);
-
 macro_rules! forwards {
     ($($wrapper:ty),*) => {$(
-        impl<S: Reports, O: Observer<S> + ?Sized> Observer<S> for $wrapper {
-            fn check(&self) -> ControlFlow<Stop> {
-                (**self).check()
-            }
+        impl<S: Reports, L: Listen<S> + ?Sized> Listen<S> for $wrapper {
             fn open(&self, scope: &S) -> Opened<'_, S> {
                 (**self).open(scope)
             }
@@ -166,32 +143,10 @@ macro_rules! forwards {
     )*};
 }
 
-forwards!(&O, Box<O>);
+forwards!(&L, Box<L>);
 
-// An observer heard in a child scope but asked in its parent's, so its check is never asked twice.
-struct Hears<'o, O: ?Sized>(&'o O);
-
-impl<S: Reports, O: Observer<S> + ?Sized> Observer<S> for Hears<'_, O> {
-    fn open(&self, scope: &S) -> Opened<'_, S> {
-        self.0.open(scope)
-    }
-    fn progress(&self, progress: Progress) {
-        self.0.progress(progress);
-    }
-    fn event(&self, event: &S::Event) {
-        self.0.event(event);
-    }
-    fn closed(&self, closed: Closed) {
-        self.0.closed(closed);
-    }
-}
-
-/// Both hear everything; the first is asked first.
-impl<S: Reports, A: Observer<S>, B: Observer<S>> Observer<S> for (A, B) {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.0.check()?;
-        self.1.check()
-    }
+/// Both hear everything, the first first.
+impl<S: Reports, A: Listen<S>, B: Listen<S>> Listen<S> for (A, B) {
     fn open(&self, scope: &S) -> Opened<'_, S> {
         let a = self.0.open(scope);
         // A first that already heard the scope open hears it end, as the scope's drop would have told it.
@@ -199,9 +154,9 @@ impl<S: Reports, A: Observer<S>, B: Observer<S>> Observer<S> for (A, B) {
             Ok(b) => b,
             Err(panic) => {
                 if let Some(a) = a.heard_by(&self.0) {
-                    let ended = Ended::Unwound;
                     a.closed(Closed {
-                        ended,
+                        name: scope.name(),
+                        ended: Ended::Unwound,
                         elapsed: Duration::ZERO,
                     });
                 }
@@ -233,36 +188,58 @@ impl<S: Reports, A: Observer<S>, B: Observer<S>> Observer<S> for (A, B) {
     }
 }
 
-// A parent's observer is borrowed, unboxed, and asked only by the parent.
+// One call: what may interrupt it, and its first interruption, which every later check repeats.
+struct Call<'c> {
+    interrupt: &'c (dyn Interrupt + 'c),
+    latch: OnceLock<Interruption>,
+}
+
+// A scope's own child listener, or its parent's, borrowed unboxed.
 enum Listener<'s, S: Reports> {
-    Own(Box<dyn Observer<S> + 's>),
-    Parents(&'s (dyn Observer<S> + 's)),
+    Own(Box<dyn Listen<S> + 's>),
+    Parents(&'s (dyn Listen<S> + 's)),
+}
+
+impl<'s, S: Reports> Listener<'s, S> {
+    fn get(&self) -> &(dyn Listen<S> + 's) {
+        match self {
+            Self::Own(own) => &**own,
+            Self::Parents(parents) => *parents,
+        }
+    }
+}
+
+// What hears a scope, since when, and the scope's name for its close.
+struct Heard<'s, S: Reports> {
+    listener: Listener<'s, S>,
+    opened: Instant,
+    name: &'static str,
 }
 
 /// An algorithm's side of one scope: it reports here and checks here.
 pub struct Scope<'s, S: Reports> {
-    // Heard here since the instant; a parent's observer heard as `Hears`, so only the parent asks it.
-    listener: Option<(Listener<'s, S>, Instant)>,
-    parent: Option<&'s Self>,
-    // The call's first stop, which every later check repeats.
-    latch: &'s OnceLock<Stop>,
+    heard: Option<Heard<'s, S>>,
+    call: &'s Call<'s>,
     // How it ended, when known before the drop; otherwise the drop infers it.
     ended: OnceLock<Ended>,
     // Summed by `advance`, so reports from several threads stay in order.
     done: Mutex<u64>,
 }
 
-/// Runs `body` as one call under `observer`; an error carrying the call's stop makes it [`Outcome::Stopped`], any other error wins. A stop for one part of the call belongs in [`Scope::under`].
+/// Runs `body` as one call named `root` under `control`; an error carrying an interruption makes
+/// it [`Outcome::Interrupted`] with that reason, the call's own or one an inner call carried out
+/// with `?`, and any other error wins.
 ///
 /// # Errors
-/// The body's error, if it carries no stop of the call.
-pub fn try_run<S: Reports, R, E: Stopping>(
-    observer: &(dyn Observer<S> + '_),
+/// The body's error, if it carries no interruption.
+pub fn try_run<S: Reports, R, E: Interrupting>(
+    control: Control<'_, S>,
+    root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
 ) -> Result<Outcome<R>, E> {
-    match call(observer, body) {
+    match call(control, root, body) {
         (Ok(result), _) => Ok(Outcome::Completed(result)),
-        (Err(_), Some(reason)) => Ok(Outcome::Stopped {
+        (Err(_), Some(reason)) => Ok(Outcome::Interrupted {
             reason,
             residue: (),
         }),
@@ -270,119 +247,108 @@ pub fn try_run<S: Reports, R, E: Stopping>(
     }
 }
 
-/// As [`try_run`], for a body whose error is [`Interrupted`]: every stop ends the call as [`Outcome::Stopped`], so only the algorithm's own error comes out.
+/// As [`try_run`], for a body whose error is [`Halt`]: every interruption ends the call as
+/// [`Outcome::Interrupted`], so only the algorithm's own error comes out.
 ///
 /// # Errors
-/// The algorithm's own error, [`Interrupted::Own`].
+/// The algorithm's own error, [`Halt::Own`].
 pub fn run_fallible<S: Reports, R, E>(
-    observer: &(dyn Observer<S> + '_),
-    body: impl FnOnce(&Scope<'_, S>) -> Result<R, Interrupted<E>>,
+    control: Control<'_, S>,
+    root: S,
+    body: impl FnOnce(&Scope<'_, S>) -> Result<R, Halt<E>>,
 ) -> Result<Outcome<R>, E> {
-    match call(observer, body).0 {
+    match call(control, root, body).0 {
         Ok(result) => Ok(Outcome::Completed(result)),
-        Err(Interrupted::Stop(reason)) => Ok(Outcome::Stopped {
+        Err(Halt::Interruption(reason)) => Ok(Outcome::Interrupted {
             reason,
             residue: (),
         }),
-        Err(Interrupted::Own(error)) => Err(error),
+        Err(Halt::Own(error)) => Err(error),
     }
 }
 
-// The body's result, and the call's stop if its error carries it.
-fn call<S: Reports, R, E: Stopping>(
-    observer: &(dyn Observer<S> + '_),
-    body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
-) -> (Result<R, E>, Option<Stop>) {
-    let latch = OnceLock::new();
-    let call = Scope {
-        listener: Some((Listener::Own(Box::new(observer)), Instant::now())),
-        parent: None,
-        latch: &latch,
-        ended: OnceLock::new(),
-        done: Mutex::new(0),
-    };
-    let result = body(&call);
-    debug_assert!(
-        result.is_err() || latch.get().is_none(),
-        "a check returned Err({:?}), but the body returned Ok: propagate check()'s Err with `?`",
-        latch.get()
-    );
-    let stopped = call.close(&result);
-    (result, stopped)
-}
-
-/// As [`try_run`], for a body whose only error is a stop.
+/// As [`try_run`], for a body whose only error is an interruption.
 pub fn run<S: Reports, R>(
-    observer: &(dyn Observer<S> + '_),
-    body: impl FnOnce(&Scope<'_, S>) -> Result<R, Stop>,
+    control: Control<'_, S>,
+    root: S,
+    body: impl FnOnce(&Scope<'_, S>) -> Result<R, Interruption>,
 ) -> Outcome<R> {
-    try_run(observer, body).unwrap_or_else(|reason| Outcome::Stopped {
+    try_run(control, root, body).unwrap_or_else(|reason| Outcome::Interrupted {
         reason,
         residue: (),
     })
 }
 
+// The body's result, and the interruption its error carries, if any.
+fn call<S: Reports, R, E: Interrupting>(
+    control: Control<'_, S>,
+    root: S,
+    body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
+) -> (Result<R, E>, Option<Interruption>) {
+    let call = Call {
+        interrupt: control.interrupt(),
+        latch: OnceLock::new(),
+    };
+    let scope = Scope::new(Some(control.listen()), &root, &call);
+    let result = body(&scope);
+    debug_assert!(
+        result.is_err() || call.latch.get().is_none(),
+        "a check returned Err({:?}), but the body returned Ok: propagate check()'s Err with `?`",
+        call.latch.get()
+    );
+    let interrupted = scope.close(&result);
+    (result, interrupted)
+}
+
 impl<'s, S: Reports> Scope<'s, S> {
+    // `scope`, heard as `parent` decides.
+    fn new(parent: Option<&'s (dyn Listen<S> + 's)>, scope: &S, call: &'s Call<'s>) -> Self {
+        let listener = parent.and_then(|parent| match parent.open(scope) {
+            Opened::Same => Some(Listener::Parents(parent)),
+            Opened::Skip => None,
+            Opened::With(child) => Some(Listener::Own(child)),
+        });
+        Scope {
+            heard: listener.map(|listener| Heard {
+                listener,
+                opened: Instant::now(),
+                name: scope.name(),
+            }),
+            call,
+            ended: OnceLock::new(),
+            done: Mutex::new(0),
+        }
+    }
+
     /// Runs `body` as a part with its own start and end, which follows from what `body` returns.
     ///
     /// # Errors
     /// `body`'s error.
-    pub fn within<R, E: Stopping>(
+    pub fn within<R, E: Interrupting>(
         &self,
         scope: S,
         body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
     ) -> Result<R, E> {
-        let child = self.open(&scope);
+        let child = Scope::new(self.listener(), &scope, self.call);
         let result = body(&child);
         child.close(&result);
         result
     }
 
-    /// As [`within`](Self::within), for a body in vocabulary `I` that this one reads [`Within`]: its scopes join this tree, and its stops are this call's.
+    /// As [`within`](Self::within), for a part named `root` in vocabulary `I` that this one reads
+    /// [`Within`]: its scopes join this tree, and its interruptions are this call's.
     ///
     /// # Errors
     /// `body`'s error.
-    pub fn within_as<I: Reports, R, E: Stopping>(
+    pub fn within_as<I: Reports, R, E: Interrupting>(
         &self,
-        scope: S,
+        root: I,
         body: impl FnOnce(&Scope<'_, I>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         S: Within<I>,
     {
-        self.nest(scope, |nest| call(nest, body).0)
-    }
-
-    /// As [`within`](Self::within), with `control` asked too: its stop ends only this part, as [`Outcome::Stopped`]; the call's stop is `Err`.
-    ///
-    /// # Errors
-    /// `body`'s error, unless it carries the part's own stop.
-    pub fn under<R, E: Stopping>(
-        &self,
-        scope: S,
-        control: &(dyn Observer<S> + '_),
-        body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
-    ) -> Result<Outcome<R>, E> {
-        let part = Part {
-            scope: self.open(&scope),
-            ask: Scope::ask,
-        };
-        match call(&(&part, control), body) {
-            (Ok(result), _) => Ok(Outcome::Completed(result)),
-            // Decided by the stop the error carries, as the call's may latch after the part's.
-            (Err(error), _)
-                if error
-                    .stop()
-                    .is_some_and(|stop| self.stopped() == Some(stop)) =>
-            {
-                Err(error)
-            }
-            (Err(_), Some(reason)) => Ok(Outcome::Stopped {
-                reason,
-                residue: (),
-            }),
-            (Err(error), None) => Err(error),
-        }
+        self.nest(|control| call(control, root, body).0)
     }
 
     /// Reports how far this scope got; a later `advance` adds to it.
@@ -395,149 +361,113 @@ impl<'s, S: Reports> Scope<'s, S> {
         self.report(|done| done + by, total);
     }
 
-    // Under the lock, so reports reach the observer in the order they were counted.
+    // Under the lock, so reports reach the listener in the order they were counted.
     fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut done = lock(&self.done);
         *done = next(*done);
-        if let Some(observer) = self.observer() {
-            observer.progress(Progress { done: *done, total });
+        if let Some(listener) = self.listener() {
+            listener.progress(Progress { done: *done, total });
         }
     }
 
     /// Reports the event `event` builds, building it only if something hears it.
     pub fn event(&self, event: impl FnOnce() -> S::Event) {
-        if let Some(observer) = self.observer() {
-            observer.event(&event());
+        if let Some(listener) = self.listener() {
+            listener.event(&event());
         }
     }
 
-    /// A safe point, where an observer here or in a scope around this one may stop the call.
+    /// A safe point, where the call's control may interrupt it.
     ///
     /// # Errors
-    /// The call's first stop, once one has stopped it.
-    pub fn check(&self) -> Result<(), Stop> {
-        match self.latched(Self::ask) {
+    /// The call's first interruption, once one has interrupted it.
+    pub fn check(&self) -> Result<(), Interruption> {
+        match self.latched() {
             ControlFlow::Break(reason) => Err(reason),
             ControlFlow::Continue(()) => Ok(()),
         }
     }
 
-    /// A scope `scope` inside this one, as the observer of an inner call: its scopes and events join this tree, its progress is this new scope's, and its checks and stops this call's.
+    /// The control for an instrumented inner call in vocabulary `I`, which `body` runs: each scope
+    /// of the inner call has a twin in this tree, its root's twin inside this scope, which hears
+    /// its progress and events and ends as that scope ended; its checks are this call's.
+    ///
+    /// An inner call that pairs this control's [`interrupt`](Control::interrupt) with a token of
+    /// its own may end interrupted while this call goes on: its twins end interrupted, and `body`
+    /// decides. Handled, this call continues; carried out with `?`, this call ends interrupted
+    /// with that reason.
     ///
     /// # Errors
     /// `body`'s error.
-    pub fn nest<R, E: Stopping>(
+    pub fn nest<I: Reports, R, E>(
         &self,
-        scope: S,
-        body: impl FnOnce(&Nest<'_, S>) -> Result<R, E>,
-    ) -> Result<R, E> {
-        let nest = Nest {
-            scope: self.open(&scope),
-            ask: Scope::ask,
-        };
-        let result = body(&nest);
-        let Nest { mut scope, .. } = nest;
-        // The inner call's end stands unless none ran or the body's own error followed it.
-        if result.as_ref().is_err_and(|error| error.stop().is_none()) {
-            scope.ended.take();
-        }
-        scope.close(&result);
-        result
+        body: impl FnOnce(Control<'_, I>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        S: Within<I>,
+    {
+        let nest = Nest(self);
+        body(Control::new(&nest, &nest))
     }
 
-    fn open(&self, scope: &S) -> Scope<'_, S> {
-        let listener = self
-            .observer()
-            .and_then(|observer| match observer.open(scope) {
-                Opened::Same => Some(Listener::Parents(observer)),
-                Opened::Skip => None,
-                Opened::With(child) => Some(Listener::Own(child)),
-            });
-        Scope {
-            listener: listener.map(|listener| (listener, Instant::now())),
-            parent: Some(self),
-            latch: self.latch,
-            ended: OnceLock::new(),
-            done: Mutex::new(0),
-        }
+    fn listener(&self) -> Option<&(dyn Listen<S> + 's)> {
+        self.heard.as_ref().map(|heard| heard.listener.get())
     }
 
-    fn is_heard(&self) -> bool {
-        self.observer().is_some()
-    }
-
-    fn stopped(&self) -> Option<Stop> {
-        self.latch.get().copied()
-    }
-
-    // Ends as `result` says, closing on drop; the latched stop if `result`'s error carries it, as an algorithm's own error does not.
-    fn close<R, E: Stopping>(self, result: &Result<R, E>) -> Option<Stop> {
-        let stopped = result.as_ref().err().and_then(|error| {
-            let reason = self.stopped()?;
-            debug_assert_eq!(
-                E::from(reason).stop(),
-                Some(reason),
-                "Stopping::stop must find the stop From<Stop> wrapped"
-            );
-            (error.stop() == Some(reason)).then_some(reason)
-        });
-        let _ = self.ended.set(match (result, stopped) {
-            (Ok(_), _) => Ended::Completed,
-            (Err(_), Some(reason)) => Ended::Stopped(reason),
-            (Err(_), None) => Ended::Failed,
-        });
-        stopped
-    }
-
-    // The call's stop, or else what `ask` says, which then latches.
-    fn latched(&self, ask: fn(&Self) -> ControlFlow<Stop>) -> ControlFlow<Stop> {
-        if let Some(&reason) = self.latch.get() {
+    // The call's interruption, or else what its control says, which then latches.
+    fn latched(&self) -> ControlFlow<Interruption> {
+        if let Some(&reason) = self.call.latch.get() {
             return ControlFlow::Break(reason);
         }
-        ask(self).map_break(|reason| *self.latch.get_or_init(|| reason))
+        self.call
+            .interrupt
+            .check()
+            .map_break(|reason| *self.call.latch.get_or_init(|| reason))
     }
 
-    fn ask_own(&self) -> ControlFlow<Stop> {
-        match &self.listener {
-            Some((Listener::Own(own), _)) => own.check(),
-            _ => ControlFlow::Continue(()),
+    // Ends as `result` says, closing on drop: interrupted with the reason its error carries, the
+    // one place a scope's end and a runner's outcome are decided, so the two always agree.
+    fn close<R, E: Interrupting>(self, result: &Result<R, E>) -> Option<Interruption> {
+        if let Some(&reason) = self.call.latch.get() {
+            debug_assert_eq!(
+                E::from(reason).interruption(),
+                Some(reason),
+                "Interrupting::interruption must find the interruption From<Interruption> wrapped"
+            );
         }
-    }
-
-    fn observer(&self) -> Option<&(dyn Observer<S> + 's)> {
-        self.listener.as_ref().map(|(listener, _)| match listener {
-            Listener::Own(own) => &**own,
-            Listener::Parents(parents) => *parents,
-        })
-    }
-
-    // Innermost first, so a scope's own rule decides before the call's.
-    fn ask(&self) -> ControlFlow<Stop> {
-        self.ask_own()?;
-        self.parent.map_or(ControlFlow::Continue(()), Scope::ask)
+        let interrupted = result.as_ref().err().and_then(Interrupting::interruption);
+        let _ = self.ended.set(match (result, interrupted) {
+            (Ok(_), _) => Ended::Completed,
+            (Err(_), Some(reason)) => Ended::Interrupted(reason),
+            (Err(_), None) => Ended::Failed,
+        });
+        interrupted
     }
 }
 
 impl<S: Reports> Drop for Scope<'_, S> {
     fn drop(&mut self) {
-        let ended = match (self.ended.get(), thread::panicking(), self.stopped()) {
+        let Some(heard) = &self.heard else {
+            return;
+        };
+        let ended = match (self.ended.get(), thread::panicking(), self.call.latch.get()) {
             (Some(&ended), _, _) => ended,
             (None, true, _) => Ended::Unwound,
-            (None, false, Some(reason)) => Ended::Stopped(reason),
+            (None, false, Some(&reason)) => Ended::Interrupted(reason),
             (None, false, None) => Ended::Failed,
         };
-        if let (Some(observer), Some((_, opened))) = (self.observer(), &self.listener) {
-            let closed = Closed {
-                ended,
-                elapsed: opened.elapsed(),
-            };
-            // A second panic out of a drop while unwinding aborts; the first is already on its way.
-            match thread::panicking() {
-                true => drop(panic::catch_unwind(AssertUnwindSafe(|| {
-                    observer.closed(closed);
-                }))),
-                false => observer.closed(closed),
-            }
+        let closed = Closed {
+            name: heard.name,
+            ended,
+            elapsed: heard.opened.elapsed(),
+        };
+        let listener = heard.listener.get();
+        // A second panic out of a drop while unwinding aborts; the first is already on its way.
+        match thread::panicking() {
+            true => drop(panic::catch_unwind(AssertUnwindSafe(|| {
+                listener.closed(closed);
+            }))),
+            false => listener.closed(closed),
         }
     }
 }
@@ -545,76 +475,61 @@ impl<S: Reports> Drop for Scope<'_, S> {
 impl<S: Reports> std::fmt::Debug for Scope<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Scope")
-            .field("heard", &self.is_heard())
-            .field("stopped", &self.stopped())
+            .field("heard", &self.heard.is_some())
+            .field("interrupted", &self.call.latch.get())
             .finish_non_exhaustive()
     }
 }
 
-/// An inner call's scope as one of this call, which ends as the inner one ended.
-pub struct Nest<'n, O: Reports> {
-    scope: Scope<'n, O>,
-    // The inner call's root asks every scope around it; its inner scopes ask only their own, as their parents ask the rest.
-    ask: fn(&Scope<'n, O>) -> ControlFlow<Stop>,
+// An inner call's control, from `Scope::nest`: it interrupts as the outer call does, and hears the
+// inner call's scopes as twins in the outer tree.
+struct Nest<'n, S: Reports>(&'n Scope<'n, S>);
+
+impl<S: Reports> Interrupt for Nest<'_, S> {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.0.latched()
+    }
 }
 
-impl<I: Reports, O: Within<I>> Observer<I> for Nest<'_, O> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.scope.latched(self.ask)
+impl<I: Reports, S: Within<I>> Listen<I> for Nest<'_, S> {
+    fn open(&self, inner: &I) -> Opened<'_, I> {
+        join(self.0, inner)
     }
-    fn open(&self, scope: &I) -> Opened<'_, I> {
-        let scope = self.scope.open(&O::scope(scope));
-        match scope.is_heard() {
-            true => Opened::With(Box::new(Nest {
-                scope,
-                ask: Scope::ask_own,
-            })),
-            false => Opened::Skip,
-        }
+}
+
+// The inner scope `inner` as a scope inside `outer`, heard there if anything hears it.
+fn join<'a, I: Reports, S: Within<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Opened<'a, I> {
+    let Some(listener) = outer.listener() else {
+        return Opened::Skip;
+    };
+    let scope = Scope::new(Some(listener), &S::scope(inner), outer.call);
+    match scope.heard.is_some() {
+        true => Opened::With(Box::new(Joined(scope))),
+        false => Opened::Skip,
+    }
+}
+
+// An inner scope's twin in the outer tree, which ends as the inner one ended.
+struct Joined<'j, S: Reports>(Scope<'j, S>);
+
+impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
+    fn open(&self, inner: &I) -> Opened<'_, I> {
+        join(&self.0, inner)
     }
     fn progress(&self, progress: Progress) {
-        self.scope.progress(progress.done, progress.total);
+        self.0.progress(progress.done, progress.total);
     }
     fn event(&self, event: &I::Event) {
-        if let Some(event) = self.scope.is_heard().then(|| O::event(event)).flatten() {
-            self.scope.event(|| event);
+        if let Some(event) = S::event(event) {
+            self.0.event(|| event);
         }
     }
     fn closed(&self, closed: Closed) {
-        let first = self.scope.ended.set(closed.ended).is_ok();
-        debug_assert!(first, "a Nest hears one inner call");
+        let _ = self.0.ended.set(closed.ended);
     }
 }
 
-// A part's scope as the root observer of its own call, in the same vocabulary.
-struct Part<'p, S: Reports> {
-    scope: Scope<'p, S>,
-    ask: fn(&Scope<'p, S>) -> ControlFlow<Stop>,
-}
-
-impl<S: Reports> Observer<S> for Part<'_, S> {
-    fn check(&self) -> ControlFlow<Stop> {
-        self.scope.latched(self.ask)
-    }
-    fn open(&self, scope: &S) -> Opened<'_, S> {
-        let scope = self.scope.open(scope);
-        match scope.is_heard() {
-            true => Opened::With(Box::new(Part {
-                scope,
-                ask: Scope::ask_own,
-            })),
-            false => Opened::Skip,
-        }
-    }
-    fn progress(&self, progress: Progress) {
-        self.scope.progress(progress.done, progress.total);
-    }
-    fn event(&self, event: &S::Event) {
-        if let Some(observer) = self.scope.observer() {
-            observer.event(event);
-        }
-    }
-    fn closed(&self, closed: Closed) {
-        let _ = self.scope.ended.set(closed.ended);
-    }
+/// A lock, read through a poisoned one: a panic elsewhere leaves counts and records as they were.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
