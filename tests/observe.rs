@@ -1,14 +1,13 @@
-use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
 use inflight::{
-    run, run_fallible, try_run, Closed, Collect, Control, Ended, Flag, Halt, Interrupt,
-    Interrupting, Interruption, Outcome, Progress, Reports, Rule, Scope, Timings, Within,
+    run, run_fallible, try_run, Closed, Collect, Control, Ended, Flag, Halt, Interrupting,
+    Interruption, Outcome, Progress, Reports, Rule, Scope, Timings, Within,
 };
 mod common;
-use common::{Recorded, Recorder, Recording};
+use common::{CountsChecks, Recorded, Recorder, Recording};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Named(&'static str);
@@ -211,88 +210,6 @@ fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {
     );
 }
 
-/// Counts the checks it is asked: once per safe point, however deep.
-#[derive(Default)]
-struct Checks(AtomicU32);
-
-impl Interrupt for Checks {
-    fn check(&self) -> ControlFlow<Interruption> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        ControlFlow::Continue(())
-    }
-}
-
-fn three_deep_check(control: Control<'_, Named>) {
-    run(control, CALL, |call| {
-        call.within(Named("block"), |block| {
-            block.within(Named("run"), |run| run.check())
-        })
-    });
-}
-
-#[test]
-fn a_token_is_asked_once_per_safe_point_however_deep() {
-    let checks = Checks::default();
-    three_deep_check(Control::new(&checks, &()));
-    assert_eq!(checks.0.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn beside_a_listener_that_opens_its_own_child_it_is_still_asked_once() {
-    let (checks, (recorder, outbox)) = (Checks::default(), recorder());
-    three_deep_check(Control::new(&checks, &recorder));
-    assert_eq!(checks.0.load(Ordering::Relaxed), 1);
-    let record = outbox.record();
-    assert_eq!(record.children[0].1.children[0].0, Named("run"));
-}
-
-#[test]
-fn checks_reach_the_call_through_unheard_scopes() {
-    let flag = Flag::new();
-    let outcome = run(Control::new(&flag, &()), CALL, |call| {
-        call.within(Named("block"), |block| {
-            block.within(Named("run"), |run| {
-                run.event(|| unreachable!("unheard"));
-                flag.raise(Interruption::Signal);
-                run.check()
-            })
-        })
-    });
-    assert_eq!(
-        outcome,
-        Outcome::Interrupted {
-            reason: Interruption::Signal,
-            residue: ()
-        }
-    );
-}
-
-#[test]
-fn a_pair_hears_both_and_asks_the_first_first() {
-    let ((left, left_out), (right, right_out)) = (recorder(), recorder());
-    let (first, second) = (Flag::new(), Flag::new());
-    first.raise(Interruption::Signal);
-    second.raise(Interruption::Requested);
-    let tokens = (&first, &second);
-    let listeners = (&left, &right);
-    let outcome = run(Control::new(&tokens, &listeners), CALL, |call| {
-        call.within(Named("block"), |block| {
-            block.event(|| vec![5]);
-            block.check()
-        })
-    });
-    assert_eq!(
-        outcome,
-        Outcome::Interrupted {
-            reason: Interruption::Signal,
-            residue: ()
-        }
-    );
-    for record in [left_out.record(), right_out.record()] {
-        assert_eq!(record.children[0].1.events, [vec![5]]);
-    }
-}
-
 #[test]
 fn timings_sum_each_kind_of_scope_under_its_name() {
     let timings = Timings::new();
@@ -474,7 +391,7 @@ fn a_nested_interruption_interrupts_the_outer_call() {
 
 #[test]
 fn a_nested_safe_point_asks_the_outer_token_once() {
-    let checks = Checks::default();
+    let checks = CountsChecks::default();
     run(Control::new(&checks, &()), OUTER, |call| {
         let _ = call.nest(|control| {
             run(control, INNER, |inner| {
@@ -486,7 +403,7 @@ fn a_nested_safe_point_asks_the_outer_token_once() {
         });
         Ok(())
     });
-    assert_eq!(checks.0.load(Ordering::Relaxed), 1);
+    assert_eq!(checks.count(), 1);
 }
 
 #[test]
