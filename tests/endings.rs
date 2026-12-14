@@ -299,6 +299,38 @@ fn an_interrupted_call_holding_its_state_resumes_from_its_residue() {
 }
 
 #[test]
+fn an_outcome_maps_and_yields_only_a_completed_result() {
+    let interrupted = Outcome::<u64, &str>::Interrupted {
+        reason: Interruption::Requested,
+        residue: "half",
+    };
+    assert_eq!(
+        Outcome::<u64, &str>::Completed(2).map(|n| n * 10),
+        Outcome::Completed(20)
+    );
+    assert_eq!(
+        interrupted.clone().map(|n| n * 10),
+        Outcome::Interrupted {
+            reason: Interruption::Requested,
+            residue: "half"
+        },
+        "an interruption and its residue pass through"
+    );
+    assert_eq!(Outcome::<u64, &str>::Completed(2).completed(), Some(2));
+    assert_eq!(interrupted.completed(), None);
+}
+
+#[test]
+fn a_halt_maps_only_the_own_error() {
+    let at = |Singular::At(k)| k;
+    assert_eq!(Halt::Own(Singular::At(1)).map(at), Halt::Own(1));
+    assert_eq!(
+        Halt::<Singular>::Interruption(Interruption::Signal).map(at),
+        Halt::Interruption(Interruption::Signal)
+    );
+}
+
+#[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "propagate check()'s Err")]
 fn a_swallowed_interruption_is_caught_in_debug_builds() {

@@ -118,15 +118,6 @@ impl<S: Reports> Recording<S> {
         Self::deliver(self.0.try_iter().collect(), deliver)
     }
 
-    /// As `drain`, waiting for each next message, until every recorder is dropped.
-    pub fn follow<E>(&self, mut deliver: impl FnMut(Message<S>) -> Result<(), E>) -> Result<(), E> {
-        while let Ok(first) = self.0.recv() {
-            let sent = std::iter::once(first).chain(self.0.try_iter()).collect();
-            Self::deliver(sent, &mut deliver)?;
-        }
-        Ok(())
-    }
-
     /// What was sent and not yet drained, as the one call's tree of scopes, from its root.
     pub fn record(&self) -> Recorded<S> {
         let mut calls = self.calls();
@@ -252,16 +243,6 @@ where
             id: self.id,
             closed,
         });
-    }
-}
-
-/// An event that a caller's generic rules understand, whatever the algorithm calls it.
-pub trait Standard {
-    fn is_iteration(&self) -> bool {
-        false
-    }
-    fn residual(&self) -> Option<f64> {
-        None
     }
 }
 
