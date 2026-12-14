@@ -31,7 +31,8 @@ impl Threads {
 
     /// Items per task, at least `grain`, in at most [`tasks`](Self::tasks) tasks under a count;
     /// `None` when one task takes all `len` or one thread runs, which leaves them on the calling
-    /// thread.
+    /// thread. [`Schedule::map`] takes only whether to split from it under a count: rayon halves
+    /// its items, into as many tasks as fit.
     #[must_use]
     pub fn per_task(self, len: usize, grain: usize) -> Option<usize> {
         let tasks = self.tasks();
@@ -71,6 +72,29 @@ impl Threads {
             threads: self,
             grain,
         }
+    }
+}
+
+/// The tasks rayon's halving cuts `len` items into, halving while both halves keep `min`: the
+/// pieces of a level take two lengths a unit apart, so it counts them level by level.
+fn halved(len: usize, min: usize) -> usize {
+    let min = min.max(1);
+    // `short` items in `shorts` pieces and one more in `longs`; `tasks` the pieces left unhalved.
+    let (mut short, mut shorts, mut longs, mut tasks) = (len, 1, 0, 0);
+    loop {
+        // A long piece halves into `short.div_ceil(2)` and more.
+        if short.div_ceil(2) < min || (longs == 0 && short / 2 < min) {
+            return tasks + shorts + longs;
+        }
+        if short / 2 < min {
+            tasks += shorts;
+            shorts = 0;
+        }
+        (shorts, longs) = match short % 2 {
+            0 => (2 * shorts + longs, longs),
+            _ => (shorts, shorts + 2 * longs),
+        };
+        short /= 2;
     }
 }
 
@@ -126,10 +150,28 @@ impl Schedule {
         }
         let items = IntoParallelIterator::into_par_iter(items);
         let count = items.len();
-        // Unsplit, one task runs every item under the whole budget.
-        let (per_task, within_task) = match self.threads.per_task(count, self.grain) {
-            Some(per) => (per, self.threads.within_task(count.div_ceil(per))),
+        // Unsplit, one task runs every item under the whole budget. Rayon halves a range only
+        // while both halves keep the minimum, so a count's own length could stop at half its tasks
+        // (2441 items under four: two of 1220) or, short, split to single items: a count takes the
+        // least minimum whose halving cuts no more tasks than it runs.
+        let (min_len, within_task) = match self.threads.per_task(count, self.grain) {
             None => (count.max(1), self.threads),
+            Some(per) => match self.threads {
+                Threads::All => (per, self.threads.within_task(count.div_ceil(per))),
+                Threads::Count(_) => {
+                    // Fewer tasks as the minimum grows; one at `count`.
+                    let tasks = self.threads.tasks();
+                    let (mut min, mut fits) = (self.grain.max(1), count);
+                    while min < fits {
+                        let mid = min + (fits - min) / 2;
+                        match halved(count, mid) <= tasks {
+                            true => fits = mid,
+                            false => min = mid + 1,
+                        }
+                    }
+                    (min, self.threads.within_task(halved(count, min)))
+                }
+            },
         };
         // Exactly sized: collect's reserve rounds a few items up to 4.
         let mut out = Vec::with_capacity(count);
@@ -138,7 +180,7 @@ impl Schedule {
         // its wrapper, for the same load.
         items
             .enumerate()
-            .with_min_len(per_task)
+            .with_min_len(min_len)
             .map_init(
                 || (&f, init()),
                 move |(f, s), (k, x)| f(s, k, x, within_task),
@@ -226,6 +268,63 @@ mod tests {
         assert_eq!(budgets, [(0, count(2)), (1, count(2))]);
         let serial = in_pool(8, || count(4).schedule(5).map(0..2, |_, _, t| t));
         assert_eq!(serial, [count(4), count(4)]);
+    }
+
+    #[test]
+    fn halving_counts_the_tasks_rayon_cuts() {
+        fn direct(len: usize, min: usize) -> usize {
+            match len / 2 >= min.max(1) {
+                true => direct(len / 2, min) + direct(len - len / 2, min),
+                false => 1,
+            }
+        }
+        for len in 0..300 {
+            for min in 0..40 {
+                assert_eq!(super::halved(len, min), direct(len, min), "{len} at {min}");
+            }
+        }
+    }
+
+    /// A count runs as many tasks at once as rayon's halving can cut within it, never more, each
+    /// under its share: four of four where four don't divide the length, not two; two of three;
+    /// and at short lengths three of seven items under four, not seven.
+    #[test]
+    fn a_count_runs_its_tasks_at_once() {
+        use crate::parallel::count::{counted, peak};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let cases = [(4, 2441, 4), (4, 2442, 4), (4, 2443, 4), (4, 2444, 4)];
+        let short = [(3, 2441, 2), (4, 3, 3), (4, 7, 3), (3, 7, 3)];
+        for (n, len, want) in cases.into_iter().chain(short) {
+            let arrived = AtomicUsize::new(0);
+            let mut budgets = Vec::new();
+            let most = peak(4, || {
+                budgets = count(n).schedule(1).map_init(
+                    || true,
+                    0..len,
+                    |first, _, _, nested| {
+                        // Each task's first item waits for the others, then holds a while so
+                        // any task beyond them overlaps.
+                        if std::mem::replace(first, false) {
+                            counted(|| {
+                                arrived.fetch_add(1, Ordering::SeqCst);
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                while arrived.load(Ordering::SeqCst) < want
+                                    && Instant::now() < deadline
+                                {
+                                    std::hint::spin_loop();
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            });
+                        }
+                        nested
+                    },
+                );
+            });
+            assert_eq!(most, want, "len {len} under {n}");
+            let share = count(n).within_task(want);
+            assert!(budgets.iter().all(|&b| b == share), "len {len} under {n}");
+        }
     }
 
     #[test]
