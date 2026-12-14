@@ -1,14 +1,15 @@
 # Instrumenting an algorithm
 
-You write four things: what your algorithm reports, how its errors carry a stop, an observer parameter on each entry point, and a call to inflight around each entry point's body. Your algorithm never learns what any observer does with a report.
+You write four things: what your algorithm reports, how its errors carry an interruption, a `Control` parameter on each entry point, and a call to inflight around each entry point's body. Your algorithm never learns what any listener does with a report.
 
 ## 1. Name what you report
 
-Write two plain enums: the parts of a run that have a start and an end (scopes), and the things that happen inside them (events). Link them once.
+Write two plain enums: the parts of a run that have a start and an end (scopes), and the things that happen inside them (events). Give the call itself a scope too: every call is named by its root. Link them once, and name each kind of scope by hand.
 
 ```rust
 #[derive(Clone, Debug)]
 pub enum SolveScope {
+    Solve,                           // the call's root
     Sweep { block: usize },
     Smoothing(SmoothScope),          // a third-party inner algorithm, see step 6
 }
@@ -21,55 +22,77 @@ pub enum SolveEvent {
 
 impl inflight::Reports for SolveScope {
     type Event = SolveEvent;
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Solve => "solve",
+            Self::Sweep { .. } => "sweep",
+            Self::Smoothing(inner) => inner.name(),
+        }
+    }
 }
 ```
 
-- Events are owned values. Building one costs nothing when no observer listens (step 4).
-- Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. An observer written for one then cannot be passed to the other.
-- An entry point that reports nothing and only checks takes `&dyn Observer<Infallible>`: inflight implements `Reports` for `std::convert::Infallible`.
+- Events are owned values. Building one costs nothing when no listener hears it (step 4).
+- `name` is the same for every scope of a kind: `Sweep { block }` is `"sweep"` for every block. Listeners such as `Timings` sum under it.
+- Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. A listener written for one then cannot be passed to the other.
+- An entry point that reports nothing and only checks still names its call, with a unit struct whose `Event` is `std::convert::Infallible`:
 
-## 2. Let your error carry a stop
+  ```rust
+  #[derive(Clone, Debug)]
+  pub struct Counting;
 
-`check()?` turns a stop into your error through `From<Stop>`. `Stopping` tells inflight which of your errors *are* that stop, so it can return `Outcome::Stopped` for them and pass every other error through:
+  impl inflight::Reports for Counting {
+      type Event = std::convert::Infallible;
+      fn name(&self) -> &'static str {
+          "counting"
+      }
+  }
+  ```
+
+## 2. Let your error carry an interruption
+
+`check()?` turns an interruption into your error through `From<Interruption>`. `Interrupting` tells inflight which of your errors *are* that interruption, so it can return `Outcome::Interrupted` for them and pass every other error through:
 
 ```rust
 #[derive(Debug)]
 pub enum SolveError {
     Singular { block: usize },
-    Stopped(Stop),
+    Interrupted(Interruption),
 }
 
-impl From<Stop> for SolveError {
-    fn from(stop: Stop) -> Self {
-        Self::Stopped(stop)
+impl From<Interruption> for SolveError {
+    fn from(reason: Interruption) -> Self {
+        Self::Interrupted(reason)
     }
 }
 
-impl inflight::Stopping for SolveError {
-    fn stop(&self) -> Option<Stop> {
+impl inflight::Interrupting for SolveError {
+    fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Stopped(stop) => Some(*stop),
+            Self::Interrupted(reason) => Some(*reason),
             Self::Singular { .. } => None,
         }
     }
 }
 ```
 
-An error that wraps another one forwards `stop()` to it, so a stop deep inside a wrapped error is still recognized. `From<Stop>` and `stop()` must agree (`E::from(s).stop() == Some(s)`); debug builds assert it.
+An error that wraps another one forwards `interruption()` to it, so an interruption deep inside a wrapped error is still recognized. `From<Interruption>` and `interruption()` must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
 
-## 3. Take an observer
+An interruption is imposed from outside. Your algorithm's own ending, such as a tolerance met or an iteration budget spent, stays in your own vocabulary.
+
+## 3. Take a `Control`
 
 ```rust
-pub fn solve(blocks: &mut [Vec<f64>], observer: &dyn Observer<SolveScope>)
+pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>)
     -> Result<Outcome<f64>, SolveError>
 ```
 
-Callers pass `&()` for nothing, `&flag` for a Ctrl-C flag, or `&(a, b)` for two observers.
+A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point, with no second form that takes none.
 
 ## 4. Run the body inside inflight
 
 ```rust
-inflight::try_run(observer, |call| {
+inflight::try_run(control, SolveScope::Solve, |call| {
     let total = blocks.len() as u64;
     let mut worst = 0.0_f64;
     for (block, x) in blocks.iter_mut().enumerate() {
@@ -82,7 +105,7 @@ inflight::try_run(observer, |call| {
                 residual /= 2.0;
                 sweep.progress(step + 1, Some(10));
                 sweep.event(|| SolveEvent::Step { residual });
-                sweep.check()?;                             // a safe point: the call may stop here
+                sweep.check()?;                             // a safe point: the call may be interrupted here
             }
             Ok::<_, SolveError>(residual)
         })?;
@@ -93,6 +116,8 @@ inflight::try_run(observer, |call| {
 })
 ```
 
+The second argument names the call: it is the root scope, and `call` is its side.
+
 Inside a scope you have six calls:
 
 | Call | Meaning |
@@ -101,8 +126,8 @@ Inside a scope you have six calls:
 | `scope.progress(done, total)` | Set how far this scope got. `total` is `Option<u64>`. |
 | `scope.advance(by, total)` | Add `by` to this scope's progress; reports from several threads stay in order. |
 | `scope.event(\|\| event)` | Report an event. The closure runs only if someone listens. |
-| `scope.check()?` | A safe point. Returns `Err(Stop)` if an observer wants the call to stop; observers answer with `ControlFlow`, and inflight turns a `Break` into this `Err` so that it sits next to your own `?`. |
-| `scope.nest(child, \|nest\| inner(nest))` | Run an instrumented inner algorithm in a scope of its own (step 6). |
+| `scope.check()?` | A safe point. Returns `Err(Interruption)` if the call's control interrupts it; tokens answer with `ControlFlow`, and inflight turns a `Break` into this `Err` so that it sits next to your own `?`. |
+| `scope.nest(\|control\| inner(control))` | Run an instrumented inner algorithm inside this scope (step 6). |
 
 A scope has one progress count: `progress` sets it and `advance` adds to it, so a resumed scope can set where it starts and then advance.
 
@@ -111,19 +136,19 @@ How a scope ends follows from what its closure returns; you never close one by h
 | The closure | The scope ends | `try_run` returns |
 |---|---|---|
 | returns `Ok` | completed | `Ok(Outcome::Completed(..))` |
-| returns an error whose `stop()` is the call's stop | stopped | `Ok(Outcome::Stopped { reason, .. })` |
-| returns any other error | failed | `Err(e)`, even if the call also stopped (e.g. a parallel sibling stopped it) |
+| returns an error whose `interruption()` is `Some(reason)` | interrupted | `Ok(Outcome::Interrupted { reason, .. })`, also for an inner call's own interruption carried out with `?` |
+| returns any other error | failed | `Err(e)`, even if the call was also interrupted (e.g. a parallel sibling was) |
 | panics | unwound | the panic continues |
 
-An infallible body uses `inflight::run`, whose closure returns `Result<R, Stop>` and which returns `Outcome<R>`. `Outcome::into_result()` turns an inner call's `Outcome` back into `Result<R, Stop>` for `?`, and `Outcome::map` changes the result and keeps a stop.
+An infallible body uses `inflight::run`, whose closure returns `Result<R, Interruption>` and which returns `Outcome<R>`. A body whose error is `Halt<E>` (an interruption or your own `E`) uses `run_fallible`. `Outcome::into_result()` turns an inner call's `Outcome` back into `Result<R, Interruption>` for `?`, and `Outcome::map` changes the result and keeps an interruption.
 
-## 5. Hand back what a stopped call leaves
+## 5. Hand back what an interrupted call leaves
 
-A resumable algorithm keeps its state outside the closure and attaches it afterwards. `holding` makes it the result when the call completes and the residue when it stops:
+A resumable algorithm keeps its state outside the closure and attaches it afterwards. `holding` makes it the result when the call completes and the residue when it is interrupted:
 
 ```rust
-pub fn iterate(mut state: Iterate, observer: &dyn Observer<SolveScope>) -> Outcome<Iterate, Iterate> {
-    inflight::run(observer, |call| {
+pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<Iterate, Iterate> {
+    inflight::run(control, SolveScope::Solve, |call| {
         while state.k < 100 {
             state.x /= 2.0;
             state.k += 1;
@@ -137,11 +162,11 @@ pub fn iterate(mut state: Iterate, observer: &dyn Observer<SolveScope>) -> Outco
 }
 ```
 
-The caller resumes by passing the residue back in: `iterate(residue, observer)`.
+The caller resumes by passing the residue back in: `iterate(residue, control)`.
 
 ## 6. Call another instrumented algorithm
 
-An inner algorithm takes an observer of *its* vocabulary. Say once how its scopes and events read in yours, then hand it a `Nest`:
+An inner algorithm takes a `Control` of *its* vocabulary. Say once how its scopes and events read in yours, then hand it the control `nest` makes:
 
 ```rust
 impl inflight::Within<SmoothScope> for SolveScope {
@@ -153,32 +178,32 @@ impl inflight::Within<SmoothScope> for SolveScope {
     }
 }
 
-call.nest(SolveScope::Smoothing(SmoothScope::Pass), |nest| {
-    smooth(x, nest).into_result()
-})?;
+call.nest(|control| smooth(x, control).into_result())?;
 ```
 
-- `nest` opens a scope of its own for the inner call. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and stops are your call's.
-- One `Nest` hears one inner call. To call the inner algorithm twice, nest twice.
-- The `Within` impl lives on your type, so it works even when the inner events are another crate's or a primitive like `u64`. Every vocabulary already reads itself unchanged.
+- The inner call's root, read through `Within`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
+- Each inner call through the control opens a scope of its own: two calls in one `nest` are two sibling scopes.
+- An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its `Outcome::Interrupted` and go on, or carry it out with `?`, and your call ends interrupted with that reason.
+- The `Within` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary already reads itself unchanged.
+- `scope.within_as(inner_root, |inner| ..)` does the same for a part of your own code written in another vocabulary.
 
 ## 7. Choose your safe points
 
-A safe point is a `check()?`. inflight never preempts a thread: a stop takes effect only where your code checks and returns the `Err`. You promise three things:
+A safe point is a `check()?`. inflight never preempts a thread: an interruption takes effect only where your code checks and returns the `Err`. You promise three things:
 
-- **Nothing half-built shows.** Call `check()` only where stopping leaves no state the caller would see half-built, including the residue you hand back.
-- **Every `Err` goes up.** Return `check()`'s `Err` with `?`, or inside your own error, up to the call's root. A body that drops it and returns `Ok` would make the call `Completed` with a result the stop cut short; debug builds panic there.
-- **Every thread checks, and often.** A thread that does not check runs to its end, and the call returns only then: a stop takes as long as the longest stretch between two checks on any thread. In Python, Ctrl-C waits that long too.
+- **Nothing half-built shows.** Call `check()` only where an interruption leaves no state the caller would see half-built, including the residue you hand back.
+- **Every `Err` goes up.** Return `check()`'s `Err` with `?`, or inside your own error, up to the call's root. A body that drops it and returns `Ok` would make the call `Completed` with a result the interruption cut short; debug builds panic there.
+- **Every thread checks, and often.** A thread that does not check runs to its end, and the call returns only then: an interruption takes as long as the longest stretch between two checks on any thread. In Python, Ctrl-C waits that long too.
 
 In return, inflight guarantees:
 
-- **The first stop holds for the whole call.** Once any check in a call returns `Err`, on any thread, every later check in that call returns the same `Err`, even if the observer would now say `Continue`.
+- **The first interruption holds for the whole call.** Once any check in a call returns `Err`, on any thread, every later check in that call returns the same `Err`, even if the tokens would now say `Continue`.
 - **Nothing that checks the call outlives it.** A scope borrows the call, so it cannot move into a detached thread; when the call returns, every thread that could check it has ended.
 
 Where to put them:
 
 - Scopes are `Sync`: blocks run in parallel each call `call.within(..)` from their own thread, and `call.advance(1, Some(blocks))` counts finished blocks in order.
-- **Keep scopes out of hot loops.** Passing a scope into a per-pivot loop cost approx-chol 2–3% of its instructions, even with no observer. Run the hot loop in chunks, and report and check between chunks:
+- **Keep scopes out of hot loops.** Passing a scope into a per-pivot loop cost approx-chol 2–3% of its instructions, even with no listener. Run the hot loop in chunks, and report and check between chunks:
 
   ```rust
   while done < total {
