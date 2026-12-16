@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
 ### Added
 
-- `pack`, behind the `pack` feature: blocks of columns from any matrix library, run by a kernel in packs. `MatrixMut` is a block in any layout (slices, rows of `[T; K]`, `ColumnMajor`, `Columns`, and faer, ndarray and nalgebra matrices behind the `faer`, `ndarray` and `nalgebra` features), and says through `layout_mut` whether it is one pack, column slices or opaque; `Pack` and `PackMut` are interleaved columns, which `with_width!` hands a kernel as rows of `[T; K]` for the widths it lists (`1..=8` by default); `by_packs` runs a kernel on any block, where it is when it is a pack and copied in and out otherwise, split as a `Packing` says (`exact`, `padded` or `even`, up to a width the caller picks, 8 by default), and `scratch_for` and `scratch_bound` size its stack. Moved from approx-chol.
-- `pack::assert_columns_alone`, behind `testing`: an apply on `k` columns gives each column the bits it gets alone.
+- `pack`, behind the `pack` feature: blocks of columns from any matrix library, run by a kernel in packs. `MatrixMut` is a block in any layout (slices, rows of `[T; K]`, `ColumnMajor`, `Columns`, and faer, ndarray and nalgebra matrices behind the `faer`, `ndarray` and `nalgebra` features), and says through `layout_mut` whether it is one pack, column slices or opaque; `Pack` and `PackMut` are interleaved columns, which `with_width!` hands a kernel as rows of `[T; K]` for the widths it lists (`1..=8` by default); `by_packs` runs a kernel on any block, where it is when it is a pack and copied in and out otherwise, split as a `Packing` says (`exact`, `padded` or `even`, up to a width the caller picks, 8 by default), and `scratch_for` and `scratch_bound` size its stack. Moved from approx-chol (#80).
+- `pack::assert_columns_alone`, behind `testing`: an apply on `k` columns gives each column the bits it gets alone (#80).
 
 ### Changed
 
@@ -125,7 +127,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/aai-institute/inflight/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/aai-institute/inflight/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/aai-institute/inflight/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/aai-institute/inflight/compare/v0.4.0...v0.5.0
