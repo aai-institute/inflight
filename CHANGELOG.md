@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `ProgressCallback::with_total(total)`: reports `total` from the first call, whatever the scopes state, so a caller that knows the work in all keeps a progress bar from running backwards as later stages start.
+- `ProgressCallback::with_total(total)`: reports `total` as the total, whatever the scopes state, so a caller that knows the work in all keeps the total from growing as later stages start (#85, #87).
 
 ### Fixed
 
-- `ProgressCallback::report` calls Python only when `(done, total)` differs from what it last handed over: a scope that restated its progress, or completed where it had reported, called it again with the same numbers.
+- `ProgressCallback::report` no longer hands Python the same `(done, total)` twice in one call: a scope that restated its progress, or completed where it had reported, called it again with the same numbers. It still calls nothing before a scope reports, and a reused callback hears each call (#85, #87).
 
 ## [0.7.1] - 2026-12-16
 
