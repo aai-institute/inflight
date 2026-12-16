@@ -219,3 +219,4 @@ Where to put them:
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap. Callers who want less ignore what they don't need; nobody can get more than you report.
 - Many short tasks: one scope for the scheduler with `advance(1, ..)` and a lazy `event`, rather than a scope per task.
+- **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind a microsecond of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.
