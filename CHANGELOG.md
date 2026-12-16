@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Tally`: one count over a call, its own progress or the summed progress of the scopes a predicate picks, against a total it may state up front. It hands each count that moved to a closure on the thread that reports it (`on_progress`), or, without one (`Polled`), answers `poll()`; a tally with a closure has no `poll`. A Rust caller gets one progress bar without writing a `Listen` impl.
+- `Control::listening(&listener)`: a control that is heard and never interrupted, for `Control::new(&(), &listener)`.
+- `ProgressCallback::from_tally(callback, tally)`: hands a library's own tally to a Python callable.
+
+### Changed
+
+- `ProgressCallback` polls a `Tally`; what it hands Python is unchanged.
+
 ### Fixed
 
 - A reused `ProgressCallback` hears each call alone. A summing one added the last call's counts to the next call's, and a report that overlapped the next call's start could hand over the last call's numbers, numbers the new call never reported, or panic. If calls overlap, only the latest is heard.
