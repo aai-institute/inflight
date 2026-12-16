@@ -24,7 +24,7 @@ pub use observe::{
 };
 #[cfg(feature = "pyo3")]
 pub use python::{interruptible, interruptible_with, Limits, ProgressCallback};
-pub use tally::{Count, Polled, Push, Tally};
+pub use tally::{Count, Polled, Tally};
 
 /// Why a call was interrupted.
 #[non_exhaustive]

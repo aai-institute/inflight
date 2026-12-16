@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use crate::observe::{lock, Closed, Ended, Listen, Opened, Progress, Reports};
 
-/// What a [`Tally`] hands over: `(done, total)`, the total `None` while unknown.
+/// What a [`Tally`] hands over: `(done, total)`, with the total computed by the chosen counting mode.
 pub type Count = (u64, Option<u64>);
 
 /// One count over a call, handed to a closure as `(done, total)` on the thread that reports, or,
@@ -24,38 +24,33 @@ pub struct Tally<S, F = Polled> {
 }
 
 /// A [`Tally`] with no closure, which [`poll`](Tally::poll) reads instead.
+///
+/// The callback dispatch hook is private, even for generic callers.
+///
+/// ```compile_fail
+/// fn invoke<T: inflight::Push>(t: T) {
+///     if T::PUSHES {
+///         t.push(42, None);
+///     }
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Polled;
 
-/// Where a [`Tally`] hands its counts: a closure, or [`Polled`] for none. Sealed, and nothing
-/// of it is callable outside the crate:
-///
-/// ```compile_fail
-/// use inflight::Push;
-/// let show = |_: u64, _: Option<u64>| {};
-/// show.push(1, None);
-/// ```
-pub trait Push: Sync + sealed::Sealed {}
+trait Push: Sync {
+    const PUSHES: bool;
+    fn push(&self, done: u64, total: Option<u64>);
+}
 
-impl<P: Sync + sealed::Sealed> Push for P {}
+impl Push for Polled {
+    const PUSHES: bool = false;
+    fn push(&self, _: u64, _: Option<u64>) {}
+}
 
-mod sealed {
-    /// The hook a [`Tally`](super::Tally) calls, out of reach outside the crate.
-    pub trait Sealed {
-        const PUSHES: bool;
-        fn push(&self, done: u64, total: Option<u64>);
-    }
-
-    impl Sealed for super::Polled {
-        const PUSHES: bool = false;
-        fn push(&self, _: u64, _: Option<u64>) {}
-    }
-
-    impl<F: Fn(u64, Option<u64>) + Sync> Sealed for F {
-        const PUSHES: bool = true;
-        fn push(&self, done: u64, total: Option<u64>) {
-            self(done, total);
-        }
+impl<F: Fn(u64, Option<u64>) + Sync> Push for F {
+    const PUSHES: bool = true;
+    fn push(&self, done: u64, total: Option<u64>) {
+        self(done, total);
     }
 }
 
@@ -128,8 +123,10 @@ impl<S: Reports> Tally<S> {
         }
     }
 
-    /// The summed progress of every scope `counted` picks, at any depth, instead; the total grows
-    /// as such scopes start, unless [`with_total`](Self::with_total) states it.
+    /// The summed progress of every scope `counted` picks, below the root, at any depth.
+    /// Unless [`with_total`](Self::with_total) sets a fixed total, each scope contributes its
+    /// reported total or, while that is unknown, its current `done`. The sum can therefore
+    /// reach the current total and then grow again as more work becomes known.
     #[must_use]
     pub fn summing(counted: fn(&S) -> bool) -> Self {
         Self {
@@ -155,7 +152,9 @@ impl<S: Reports> Tally<S> {
     }
 
     /// The same tally, handing each count that moved to `push` on the thread that reports it:
-    /// a worker thread, under the tally's lock, so keep it cheap.
+    /// possibly a worker thread. The tally holds its lock to preserve order. Keep the closure
+    /// cheap and avoid reporting back into the same tally, which would deadlock.
+    #[must_use]
     pub fn on_progress<F: Fn(u64, Option<u64>) + Sync>(self, push: F) -> Tally<S, F> {
         Tally {
             counted: self.counted,
@@ -172,7 +171,7 @@ impl<S: Reports> Default for Tally<S> {
     }
 }
 
-impl<S: Reports, F: Push> Tally<S, F> {
+impl<S: Reports, F> Tally<S, F> {
     /// The same tally, handing `total` over as the total in every count, whatever the scopes
     /// state: for a caller that knows the work in all before its stages start, so the total does
     /// not grow as later stages start. The caller states at least the work the counted scopes
@@ -186,7 +185,10 @@ impl<S: Reports, F: Push> Tally<S, F> {
     }
 
     // A slot's progress, from what it holds; a slot a later call cleared is gone.
-    fn set(&self, slot: Slot, progress: impl FnOnce(Progress) -> Option<Progress>) {
+    fn set(&self, slot: Slot, progress: impl FnOnce(Progress) -> Option<Progress>)
+    where
+        F: Push,
+    {
         let mut seen = lock(&self.seen);
         if slot.generation != seen.generation {
             return;
@@ -194,16 +196,19 @@ impl<S: Reports, F: Push> Tally<S, F> {
         if let Some(progress) = progress(seen.slots[slot.index]) {
             seen.slots[slot.index] = progress;
             seen.moved = true;
-            if <F as sealed::Sealed>::PUSHES {
+            if F::PUSHES {
                 if let Some((done, total)) = seen.take(self.counted.is_some(), self.total) {
-                    sealed::Sealed::push(&self.push, done, total);
+                    self.push.push(done, total);
                 }
             }
         }
     }
 
     // A scope below the call's root: counted if picked, else only looked through.
-    fn open_below(&self, generation: u64, scope: &S) -> Opened<'_, S> {
+    fn open_below(&self, generation: u64, scope: &S) -> Opened<'_, S>
+    where
+        F: Push,
+    {
         match self.counted {
             Some(counted) if counted(scope) => {
                 let mut seen = lock(&self.seen);

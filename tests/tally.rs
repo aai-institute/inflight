@@ -92,3 +92,18 @@ fn a_tally_without_a_predicate_hears_the_calls_own_progress() {
     });
     assert_eq!(heard.into_inner().unwrap(), [(1, Some(3)), (3, Some(3))]);
 }
+
+#[test]
+fn an_unknown_total_contributes_done_until_the_scope_reports_a_total() {
+    let tally = Tally::summing(counted);
+    let _ = run(Control::listening(&tally), CALL, |call| {
+        call.within(COUNTED, |stage| {
+            stage.progress(3, None);
+            assert_eq!(tally.poll(), Some((3, Some(3))));
+            stage.progress(3, Some(10));
+            assert_eq!(tally.poll(), Some((3, Some(10))));
+            Ok::<(), Interruption>(())
+        })
+    });
+    assert_eq!(tally.poll(), Some((10, Some(10))));
+}

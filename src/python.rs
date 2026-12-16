@@ -149,7 +149,8 @@ impl<S: Reports> ProgressCallback<S> {
         Self::from_tally(callback, Tally::new())
     }
 
-    /// The summed progress of every scope `counted` picks, at any depth, instead; the total grows as such scopes start, unless [`with_total`](Self::with_total) states it.
+    /// Sums selected scopes as [`Tally::summing`] does. Each unknown total contributes
+    /// the scope's current `done` unless [`with_total`](Self::with_total) sets a fixed total.
     pub fn summing(callback: Option<Bound<'_, PyAny>>, counted: fn(&S) -> bool) -> Self {
         Self::from_tally(callback, Tally::summing(counted))
     }
