@@ -25,9 +25,10 @@ rayon = { version = "1.10", optional = true }
 rstest = { version = "0.26.1", default-features = false }
 
 [features]
+pack = ["dep:dyn-stack"]
 pyo3 = ["dep:pyo3"]
 rayon = ["dep:rayon", "dep:dyn-stack"]
-testing = ["rayon"]
+testing = ["rayon", "pack"]
 
 # Denied, not forbidden: `parallel::disjoint` and `parallel::places` alone allow it, for tasks writing
 # one shared slice.

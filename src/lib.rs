@@ -1,12 +1,15 @@
 //! Primitives for numerical libraries: interrupt a running computation at the safe points it
-//! chooses and learn why it ended, hear what it reports, and run parallel work whose results do
-//! not depend on the thread count.
+//! chooses and learn why it ended, hear what it reports, run parallel work whose results do not
+//! depend on the thread count, and take blocks of columns from any matrix library in packs whose
+//! results do not depend on the columns they ride with.
 
 #![deny(missing_docs)]
 
 mod controls;
 mod listeners;
 mod observe;
+#[cfg(feature = "pack")]
+pub mod pack;
 #[cfg(feature = "rayon")]
 pub mod parallel;
 #[cfg(feature = "pyo3")]
