@@ -7,19 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-17
+
 ### Added
 
-- `Tally`: one count over a call, its own progress or the summed progress of the scopes a predicate picks, against a total it may state up front. It hands each count that moved to a closure on the thread that reports it (`on_progress`), or, without one (`Polled`), answers `poll()`; a tally with a closure has no `poll`. A Rust caller gets one progress bar without writing a `Listen` impl.
-- `Control::listening(&listener)`: a control that is heard and never interrupted, for `Control::new(&(), &listener)`.
-- `ProgressCallback::from_tally(callback, tally)`: hands a library's own tally to a Python callable.
+- `Tally`: one count over a call, its own progress or the summed progress of the scopes a predicate picks, against a total it may state up front. It hands each count that moved to a closure on the thread that reports it (`on_progress`), or, without one (`Polled`), answers `poll()`; a tally with a closure has no `poll`. A Rust caller gets one progress bar without writing a `Listen` impl (#89).
+- `Control::listening(&listener)`: a control that is heard and never interrupted, for `Control::new(&(), &listener)` (#89).
+- `ProgressCallback::from_tally(callback, tally)`: hands a library's own tally to a Python callable (#89).
 
 ### Changed
 
-- `ProgressCallback` polls a `Tally`; what it hands Python is unchanged.
+- `ProgressCallback` polls a `Tally`; what it hands Python is unchanged (#89).
 
 ### Fixed
 
-- A reused `ProgressCallback` hears each call alone. A summing one added the last call's counts to the next call's, and a report that overlapped the next call's start could hand over the last call's numbers, numbers the new call never reported, or panic. If calls overlap, only the latest is heard.
+- A reused `ProgressCallback` hears each call alone. A summing one added the last call's counts to the next call's, and a report that overlapped the next call's start could hand over the last call's numbers, numbers the new call never reported, or panic. If calls overlap, only the latest is heard (#88).
 
 ## [0.7.2] - 2026-12-16
 
@@ -166,7 +168,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/aai-institute/inflight/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/aai-institute/inflight/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/aai-institute/inflight/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/aai-institute/inflight/compare/v0.6.1...v0.7.0
