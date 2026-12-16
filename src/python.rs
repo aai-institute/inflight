@@ -147,7 +147,9 @@ pub struct ProgressCallback<S> {
     seen: Mutex<Vec<Progress>>,
     // The total stated up front, else the scopes' own.
     total: Option<u64>,
-    // What the callable was last handed, so a report that moved nothing calls nothing.
+    // Set by each progress a scope reports; nothing is handed over before the first.
+    moved: AtomicBool,
+    // What the callable was last handed in this call, so a report that restates it calls nothing.
     reported: Mutex<Option<(u64, Option<u64>)>>,
 }
 
@@ -162,6 +164,7 @@ impl<S: Reports> ProgressCallback<S> {
                 total: None,
             }]),
             total: None,
+            moved: AtomicBool::new(false),
             reported: Mutex::new(None),
         }
     }
@@ -175,7 +178,7 @@ impl<S: Reports> ProgressCallback<S> {
         }
     }
 
-    /// The same listener, reporting `total` as the total from the first call, whatever the scopes state: for a caller that knows the work in all before its stages start, so a progress bar never runs backwards.
+    /// The same listener, handing `total` over as the total in every report, whatever the scopes state: for a caller that knows the work in all before its stages start, so the total does not grow as later stages start. The caller states at least the work the counted scopes will report; `done` is handed over as they report it.
     #[must_use]
     pub fn with_total(self, total: u64) -> Self {
         Self {
@@ -184,7 +187,7 @@ impl<S: Reports> ProgressCallback<S> {
         }
     }
 
-    /// Calls the callable if the progress moved since the last report; meant for [`interruptible_with`]'s `on_wake`.
+    /// Calls the callable if a scope reported since the last report and what it would hand over changed; meant for [`interruptible_with`]'s `on_wake`, on one thread at a time.
     ///
     /// # Errors
     /// The callable's exception.
@@ -192,16 +195,19 @@ impl<S: Reports> ProgressCallback<S> {
         let Some(callback) = &self.callback else {
             return Ok(());
         };
-        let (done, total) = {
+        if !self.moved.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let now = {
             let seen = lock(&self.seen);
-            match self.counted {
-                None => (seen[0].done, seen[0].total),
-                Some(_) => seen.iter().fold((0, Some(0)), |(done, total), p| {
+            match (self.counted, self.total) {
+                (None, stated) => (seen[0].done, stated.or(seen[0].total)),
+                (Some(_), Some(stated)) => (seen.iter().map(|p| p.done).sum(), Some(stated)),
+                (Some(_), None) => seen.iter().fold((0, Some(0)), |(done, total), p| {
                     (done + p.done, total.map(|t| t + p.total.unwrap_or(p.done)))
                 }),
             }
         };
-        let now = (done, self.total.or(total));
         if lock(&self.reported).replace(now) == Some(now) {
             return Ok(());
         }
@@ -210,6 +216,7 @@ impl<S: Reports> ProgressCallback<S> {
 
     fn set(&self, slot: usize, progress: Progress) {
         lock(&self.seen)[slot] = progress;
+        self.moved.store(true, Ordering::Release);
     }
 
     // A scope below the call's root: counted if picked, else only looked through.
@@ -244,6 +251,8 @@ impl<S> std::fmt::Debug for ProgressCallback<S> {
 // never summed, and every call it hears reports its own progress into the one slot `report` reads.
 impl<S: Reports> Listen<S> for ProgressCallback<S> {
     fn open(&self, _root: &S) -> Opened<'_, S> {
+        // A new call: what it reports is handed over even if the last call ended on the same numbers.
+        *lock(&self.reported) = None;
         match (&self.callback, self.counted) {
             (None, _) => Opened::Skip,
             (Some(_), None) => Opened::With(Box::new(Counted {

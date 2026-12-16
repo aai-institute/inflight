@@ -213,3 +213,119 @@ fn a_stage_that_ends_where_it_reported_calls_nothing_more() {
         );
     });
 }
+
+#[test]
+fn nothing_is_handed_over_before_a_scope_reports() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let listeners = [
+            ProgressCallback::<Part>::new(Some(callback.clone())),
+            ProgressCallback::summing(Some(callback.clone()), |part| *part == Part::Counted),
+            ProgressCallback::summing(Some(callback), |part| *part == Part::Counted).with_total(9),
+        ];
+        for progress in &listeners {
+            progress.report(py).unwrap();
+            // A call whose counted scopes, if any, never report.
+            let _ = run(Control::new(&(), progress), Part::Call, |call| {
+                call.within(Part::Other, |_| Ok::<(), Interruption>(()))
+            });
+            progress.report(py).unwrap();
+        }
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            Vec::<(u64, Option<u64>)>::new()
+        );
+    });
+}
+
+#[test]
+fn a_first_report_of_nothing_done_is_handed_over() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let progress = ProgressCallback::<Part>::new(Some(callback));
+        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+            call.progress(0, None);
+            Ok::<(), Interruption>(())
+        });
+        progress.report(py).unwrap();
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            [(0, None)]
+        );
+    });
+}
+
+#[test]
+fn a_reused_callback_hears_each_call_that_ends_on_the_same_numbers() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let progress = ProgressCallback::<Part>::new(Some(callback));
+        for _ in 0..2 {
+            let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+                call.progress(3, Some(3));
+                Ok::<(), Interruption>(())
+            });
+            progress.report(py).unwrap();
+        }
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            [(3, Some(3)), (3, Some(3))]
+        );
+    });
+}
+
+#[test]
+fn a_stated_total_is_handed_over_whatever_the_scopes_state() {
+    Python::initialize();
+    Python::attach(|py| {
+        for (stated, expected) in [
+            (Some(14), [(3, Some(14))].as_slice()),
+            (None, &[(3, Some(7)), (3, Some(9))]),
+        ] {
+            let (seen, callback) = seen(py);
+            let mut progress =
+                ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
+            if let Some(total) = stated {
+                progress = progress.with_total(total);
+            }
+            let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+                call.within(Part::Counted, |counted| {
+                    counted.progress(3, Some(7));
+                    progress.report(py).unwrap();
+                    // Only the scope's total moved: a stated total hides it.
+                    counted.progress(3, Some(9));
+                    progress.report(py).unwrap();
+                    Err::<(), Interruption>(Interruption::Requested)
+                })
+            });
+            assert_eq!(seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(), expected);
+        }
+    });
+}
+
+#[test]
+fn a_stated_total_never_adds_the_scopes_totals() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let progress =
+            ProgressCallback::summing(Some(callback), |part| *part == Part::Counted).with_total(14);
+        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+            call.within(Part::Counted, |first| {
+                first.progress(1, Some(u64::MAX));
+                call.within(Part::Counted, |second| {
+                    second.progress(2, Some(1));
+                    progress.report(py).unwrap();
+                    Err::<(), Interruption>(Interruption::Requested)
+                })
+            })
+        });
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            [(3, Some(14))]
+        );
+    });
+}
