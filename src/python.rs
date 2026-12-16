@@ -19,6 +19,9 @@ const SIGNAL_POLL: Duration = Duration::from_millis(50);
 ///
 /// # Errors
 /// The signal handler's exception, else `work`'s error.
+///
+/// # Panics
+/// Resumes `work`'s panic.
 pub fn interruptible<T: Send>(
     py: Python<'_>,
     work: impl FnOnce(&Flag) -> PyResult<T> + Send,
@@ -30,6 +33,9 @@ pub fn interruptible<T: Send>(
 ///
 /// # Errors
 /// The signal handler's or `on_wake`'s exception, else `work`'s error.
+///
+/// # Panics
+/// Resumes `work`'s panic; a panic in `on_wake` interrupts `work` and resumes once it ends.
 pub fn interruptible_with<T: Send>(
     py: Python<'_>,
     mut on_wake: impl FnMut(Python<'_>) -> PyResult<()>,
@@ -38,11 +44,12 @@ pub fn interruptible_with<T: Send>(
     let (flag, done, main) = (Flag::new(), AtomicBool::new(false), thread::current());
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let result = work(&flag);
-            done.store(true, Ordering::Release);
-            main.unpark();
-            result
+            // Dropped as `work` returns or unwinds, so a panic still wakes the main thread to resume it.
+            let _done = Done(&done, main);
+            work(&flag)
         });
+        // Dropped before the scope waits on `work`, so a panic here still interrupts it; once `work` ended, no one sees it.
+        let _interrupt = Interrupting(&flag);
         let mut raised = Ok(());
         loop {
             // Read before waking, so the last wake sees everything `work` reported.
@@ -66,6 +73,25 @@ pub fn interruptible_with<T: Send>(
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         raised.and(result)
     })
+}
+
+// Marks the work done and wakes the main thread when dropped.
+struct Done<'a>(&'a AtomicBool, thread::Thread);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        self.1.unpark();
+    }
+}
+
+// Interrupts the work when dropped.
+struct Interrupting<'a>(&'a Flag);
+
+impl Drop for Interrupting<'_> {
+    fn drop(&mut self) {
+        self.0.raise(Interruption::Requested);
+    }
 }
 
 impl From<Interruption> for PyErr {
