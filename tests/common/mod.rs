@@ -265,13 +265,13 @@ impl Interrupt for CountsChecks {
 
 /// Never opens a child, so it hears every scope as one; keeps what it heard.
 #[derive(Debug, Default)]
-pub struct Tally {
+pub struct AsOne {
     events: AtomicU64,
     closes: AtomicU64,
     progress: Mutex<Vec<Progress>>,
 }
 
-impl Tally {
+impl AsOne {
     pub fn events(&self) -> u64 {
         self.events.load(Ordering::Relaxed)
     }
@@ -285,7 +285,7 @@ impl Tally {
     }
 }
 
-impl<S: Reports> Listen<S> for Tally {
+impl<S: Reports> Listen<S> for AsOne {
     fn progress(&self, progress: Progress) {
         self.progress.lock().unwrap().push(progress);
     }

@@ -14,6 +14,7 @@ pub mod pack;
 pub mod parallel;
 #[cfg(feature = "pyo3")]
 mod python;
+mod tally;
 
 pub use controls::{Control, Deadline, Flag, Interrupt};
 pub use listeners::{Collect, Rule, Timings};
@@ -23,6 +24,7 @@ pub use observe::{
 };
 #[cfg(feature = "pyo3")]
 pub use python::{interruptible, interruptible_with, Limits, ProgressCallback};
+pub use tally::{Count, Polled, Tally};
 
 /// Why a call was interrupted.
 #[non_exhaustive]

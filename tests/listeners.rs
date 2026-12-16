@@ -11,7 +11,7 @@ use inflight::{
     Outcome, Progress, Reports, Rule, Timings,
 };
 mod common;
-use common::{CountsChecks, Named, Recorder, Tally, CALL};
+use common::{AsOne, CountsChecks, Named, Recorder, CALL};
 
 #[test]
 fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {
@@ -76,7 +76,7 @@ fn collect_keeps_the_events_it_picks_from_every_scope() {
 fn an_optional_listener_hears_only_when_present() {
     for verbose in [false, true] {
         let flag = Flag::new();
-        let tally = verbose.then(Tally::default);
+        let tally = verbose.then(AsOne::default);
         let shown: &dyn Listen<Named> = tally.as_ref().map_or(&(), |t| t);
         let outcome = run(Control::new(&flag, shown), CALL, |call| {
             call.within(Named("pass"), |pass| {
@@ -117,7 +117,7 @@ impl<S: Reports, L: Listen<S>> Listen<S> for Wrap<L> {
 #[test]
 fn a_wrapped_pair_hears_each_report_once_at_depth() {
     let checks = CountsChecks::default();
-    let tally = Tally::default();
+    let tally = AsOne::default();
     let (recorder, outbox) = Recorder::<Named>::new();
     let listener = Wrap((&tally, &recorder));
     let outcome = run(Control::new(&checks, &listener), CALL, |call| {
@@ -181,7 +181,7 @@ impl Interrupt for Rules<'_> {
 #[test]
 fn runtime_lists_ask_each_rule_once_and_tell_each_listener_once() {
     let (a, b) = (CountsChecks::default(), CountsChecks::default());
-    let (x, y) = (Tally::default(), Tally::default());
+    let (x, y) = (AsOne::default(), AsOne::default());
     let rules = Rules(vec![Box::new(&a), Box::new(&b)]);
     let many = Many(vec![Box::new(&x), Box::new(Wrap(&y))]);
     run(Control::new(&rules, &many), CALL, |call| {

@@ -58,6 +58,7 @@ Tokens implement `Interrupt`, one method, `check`. Listeners implement only the 
 
 - `Flag` and `Deadline` interrupt any computation.
 - `Timings` sums the time spent per scope name, and `Collect` keeps the events a closure picks.
+- `Tally` is one progress count over a call, its own or the summed progress of the scopes it picks: a closure hears each count that moved (`on_progress`), or a UI loop polls it (`poll`). `Control::listening(&tally)` passes it with no interrupt.
 - `Rule` is a rule of your own on what the call reports, passed as both token and listener; it interrupts with `Interruption::Rule(name)`, so it can be told apart from a cancel.
 
 See [`guides/observing.md`](guides/observing.md).
@@ -75,7 +76,7 @@ let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &(
 Two types turn a Python function's keyword arguments into inflight:
 
 - `Limits::new(timeout)?` is a token that interrupts any computation after `timeout` seconds, raising `TimeoutError`; a bad `timeout` is a `ValueError`.
-- `ProgressCallback::new(progress)` is a listener that hands the call's own progress to a Python `progress(done, total)`, and `ProgressCallback::summing(progress, |scope| ..)` the summed progress of the scopes it picks; `.with_total(total)` states the total, for a caller that knows it before its stages start. Call its `report(py)` from `interruptible_with`'s hook, on one thread; it calls Python only once a scope has reported, never twice in a call with the same numbers, and does nothing without a callable. A reused callback hears each call alone; if calls overlap, only the latest is heard, so give overlapping calls separate callbacks.
+- `ProgressCallback::new(progress)` is a listener that hands the call's own progress to a Python `progress(done, total)`, and `ProgressCallback::summing(progress, |scope| ..)` the summed progress of the scopes it picks; `.with_total(total)` states the total, for a caller that knows it before its stages start, and `ProgressCallback::from_tally(progress, tally)` takes a library's own `Tally`. Call its `report(py)` from `interruptible_with`'s hook, on one thread; it calls Python only once a scope has reported, never twice in a call with the same numbers, and does nothing without a callable. A reused callback hears each call alone; if calls overlap, only the latest is heard, so give overlapping calls separate callbacks.
 
 ```rust
 let limits = inflight::Limits::new(timeout)?;
