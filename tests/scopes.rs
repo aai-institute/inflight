@@ -4,7 +4,7 @@ use std::thread;
 
 use inflight::{run, Control, Ended, Interruption, Outcome, Progress, Scope};
 mod common;
-use common::{Named, Recorder, Tally, CALL};
+use common::{AsOne, Named, Recorder, CALL};
 
 #[test]
 fn nothing_is_built_for_an_unheard_scope() {
@@ -59,7 +59,7 @@ fn a_recorder_keeps_the_tree_in_starting_order() {
 // A resumed call starts from its residue's count, then advances.
 #[test]
 fn advance_continues_from_reported_progress() {
-    let tally = Tally::default();
+    let tally = AsOne::default();
     run(Control::new(&(), &tally), CALL, |call| {
         call.within(Named("part"), |part| {
             part.progress(500, Some(1000));

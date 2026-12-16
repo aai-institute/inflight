@@ -10,7 +10,7 @@ use inflight::{
     Within,
 };
 mod common;
-use common::{CountsChecks, Failure, Message, Named, Recorder, Tally, CALL};
+use common::{AsOne, CountsChecks, Failure, Message, Named, Recorder, CALL};
 
 /// An outer algorithm that nests `Named` calls, as within nests approx-chol's builds.
 #[derive(Clone, Debug, PartialEq)]
@@ -146,7 +146,7 @@ fn parallel_scopes_each_nest_their_own_inner_call() {
 
 #[test]
 fn a_nested_roots_progress_is_its_twins_and_leaves_the_outer_count_alone() {
-    let tally = Tally::default();
+    let tally = AsOne::default();
     let (recorder, outbox) = Recorder::<OuterScope>::new();
     run(Control::new(&(), &(&tally, &recorder)), OUTER, |call| {
         call.within(OuterScope::Rung(1), |rung| {
@@ -541,7 +541,7 @@ fn mid(control: Control<'_, Mid>) -> Outcome<()> {
 #[test]
 fn three_vocabularies_nest_and_each_report_is_heard_once() {
     let checks = CountsChecks::default();
-    let tally = Tally::default();
+    let tally = AsOne::default();
     let (recorder, outbox) = Recorder::<Top>::new();
     let outcome = run(
         Control::new(&checks, &(&tally, &recorder)),
