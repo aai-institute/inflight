@@ -178,7 +178,7 @@ impl<S: Reports> ProgressCallback<S> {
         }
     }
 
-    /// The same listener, reporting `total` as the total from the first call, whatever the scopes state: for a caller that knows the work in all before its stages start, so the total does not grow as later stages start. The caller states at least the work the counted scopes will report; `done` is handed over as they report it.
+    /// The same listener, handing `total` over as the total in every report, whatever the scopes state: for a caller that knows the work in all before its stages start, so the total does not grow as later stages start. The caller states at least the work the counted scopes will report; `done` is handed over as they report it.
     #[must_use]
     pub fn with_total(self, total: u64) -> Self {
         Self {
