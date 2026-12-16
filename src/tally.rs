@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 use crate::observe::{lock, Closed, Ended, Listen, Opened, Progress, Reports};
 
-/// What a [`Tally`] hands over: `(done, total)`, with the total computed by the chosen counting mode.
+/// What a [`Tally`] hands over: `(done, total)`, the total as its counting mode computes it, and
+/// `None` while a call's own progress states none.
 pub type Count = (u64, Option<u64>);
 
 /// One count over a call, handed to a closure as `(done, total)` on the thread that reports, or,
