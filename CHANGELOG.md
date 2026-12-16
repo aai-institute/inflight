@@ -9,12 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `pack`, behind the `pack` feature: blocks of columns from any matrix library, run by a kernel in packs. `MatrixMut` is a block in any layout (slices, rows of `[T; K]`, `ColumnMajor`, `Columns`), and says through `layout_mut` whether it is one pack, column slices or opaque; `Pack` and `PackMut` are interleaved columns, which `with_width!` hands a kernel as rows of `[T; K]` for the widths it lists (`1..=8` by default); `by_packs` runs a kernel on any block, where it is when it is a pack and copied in and out otherwise, split as a `Packing` says (`exact`, `padded` or `even`, up to a width the caller picks, 8 by default), and `scratch_for` and `scratch_bound` size its stack. Moved from approx-chol.
+- `pack`, behind the `pack` feature: blocks of columns from any matrix library, run by a kernel in packs. `MatrixMut` is a block in any layout (slices, rows of `[T; K]`, `ColumnMajor`, `Columns`, and faer, ndarray and nalgebra matrices behind the `faer`, `ndarray` and `nalgebra` features), and says through `layout_mut` whether it is one pack, column slices or opaque; `Pack` and `PackMut` are interleaved columns, which `with_width!` hands a kernel as rows of `[T; K]` for the widths it lists (`1..=8` by default); `by_packs` runs a kernel on any block, where it is when it is a pack and copied in and out otherwise, split as a `Packing` says (`exact`, `padded` or `even`, up to a width the caller picks, 8 by default), and `scratch_for` and `scratch_bound` size its stack. Moved from approx-chol.
 - `pack::assert_columns_alone`, behind `testing`: an apply on `k` columns gives each column the bits it gets alone.
 
 ### Changed
 
-- The minimum Rust is 1.88.
+- The minimum Rust is 1.88; the `nalgebra` feature needs 1.90, as nalgebra 0.35 does.
 
 ## [0.6.1] - 2026-12-16
 

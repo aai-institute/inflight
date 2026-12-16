@@ -15,6 +15,13 @@ use std::marker::PhantomData;
 
 use dyn_stack::{MemStack, StackReq};
 
+#[cfg(feature = "faer")]
+mod faer;
+#[cfg(feature = "nalgebra")]
+mod nalgebra;
+#[cfg(feature = "ndarray")]
+mod ndarray;
+
 pub use crate::with_width;
 
 /// The widest pack a [`Packing`] makes unless told otherwise, and the widest [`with_width`]

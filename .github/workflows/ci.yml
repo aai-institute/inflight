@@ -42,14 +42,25 @@ jobs:
         run: pixi run -e ci coverage
 
   msrv:
-    name: MSRV (1.88.0)
+    name: MSRV (${{ matrix.rust }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The crate's MSRV; nalgebra 0.35 needs 1.90, through wide 1.8.
+          - rust: 1.88.0
+            features: pyo3,rayon,testing,faer,ndarray
+          - rust: 1.90.0
+            features: pyo3,rayon,testing,faer,ndarray,nalgebra
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
-      - name: cargo check (all features, at the declared MSRV)
-        run: cargo check --all-features
+      - name: cargo check (every feature the toolchain builds)
+        run: cargo check --features "${{ matrix.features }}"
 
   deny:
     name: Dependency policy (licenses, duplicates, advisories, sources)
