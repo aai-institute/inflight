@@ -134,7 +134,7 @@ fn every_layout_gives_each_column_what_it_gets_alone() {
     let want = expected(&columns(5, 3));
     assert!((0..3).all(|c| rows.iter().map(|r| r[c]).eq(want[c].iter().copied())));
 
-    // Wider than a pack: staged through its columns.
+    // Wider than a pack: copied in row chunks.
     let mut wide: Vec<[f64; 12]> = (0..5)
         .map(|i| std::array::from_fn(|c| (c * 100 + i) as f64))
         .collect();
@@ -144,4 +144,147 @@ fn every_layout_gives_each_column_what_it_gets_alone() {
     let want = expected(&columns(5, 12));
     assert!((0..12).all(|c| wide.iter().map(|r| r[c]).eq(want[c].iter().copied())));
     assert_eq!(in_place, wide);
+}
+
+/// An empty stack at an address no `f64` can sit at, whatever `buffer`'s own (16 bytes at least).
+fn unaligned_empty(buffer: &mut [std::mem::MaybeUninit<u8>]) -> &mut MemStack {
+    let at = buffer.as_ptr().align_offset(8) + 1;
+    MemStack::new(&mut buffer[at..at])
+}
+
+#[test]
+fn zero_cells_ask_no_alignment() {
+    assert_eq!(copied::<f64>(0, true, 8, StackReq::EMPTY), StackReq::EMPTY);
+    assert_eq!(copied::<f64>(5, false, 0, StackReq::EMPTY), StackReq::EMPTY);
+    for packing in PACKINGS {
+        let bound = scratch_bound::<f64>(0, 20, packing, |_| StackReq::EMPTY);
+        assert_eq!(bound, StackReq::EMPTY, "{packing:?}");
+    }
+    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 16];
+    for packing in PACKINGS {
+        // A column alone needs no cell; no rows need none either.
+        let mut data = columns(5, 1).concat();
+        let mut one = ColumnMajor::new(&mut data, 5).unwrap();
+        by_packs(&mut one, packing, unaligned_empty(&mut buffer), kernel).unwrap();
+        assert_eq!(data, expected(&columns(5, 1)).concat());
+        for count in [1, 3, 9] {
+            let mut empty = vec![Vec::new(); count];
+            let mut block = Columns::new(&mut empty).unwrap();
+            let stack = unaligned_empty(&mut buffer);
+            by_packs(&mut block, packing, stack, kernel).unwrap();
+        }
+    }
+}
+
+#[test]
+fn one_pack_is_sized_without_its_block() {
+    let need = |width: usize| StackReq::new::<f64>(3 * width + 1);
+    for packing in PACKINGS
+        .into_iter()
+        .flat_map(|p| [p, p.up_to(4), p.up_to(12)])
+    {
+        for width in 1..=40 {
+            let mut rows = vec![0.0; 5 * width];
+            let mut block = PackMut::new(&mut rows, width);
+            let with = scratch_for::<f64, _>(&mut block, packing, need);
+            let without = pack_scratch::<f64>(5, width, packing, need);
+            assert_eq!(without, with, "{width} columns, {packing:?}");
+        }
+    }
+    // No columns: `[[T; 0]]` is the one block of none.
+    let mut none = [[0.0; 0]; 5];
+    let with = scratch_for::<f64, _>(&mut none[..], Packing::exact(), need);
+    assert_eq!(pack_scratch::<f64>(5, 0, Packing::exact(), need), with);
+    // A pack wider than `max_width` copies in row chunks: no staging column.
+    let wide = pack_scratch::<f64>(5, 12, Packing::exact(), |_| StackReq::EMPTY);
+    assert_eq!(wide, StackReq::new::<f64>(5 * 8));
+    assert_eq!(
+        pack_scratch::<f64>(0, 12, Packing::exact(), need),
+        StackReq::EMPTY
+    );
+}
+
+#[test]
+fn wide_rows_are_copied_in_chunks_whatever_the_split() {
+    for width in [2, 5, 8, 9, 12, 16, 17, 23] {
+        for packing in PACKINGS
+            .into_iter()
+            .flat_map(|p| [p, p.up_to(1), p.up_to(3), p.up_to(8)])
+        {
+            let rows = 5;
+            let mut wide: Vec<f64> = (0..rows * width)
+                .map(|at| ((at % width) * 100 + at / width) as f64)
+                .collect();
+            let want = expected(&columns(rows, width));
+            run(&mut PackMut::new(&mut wide, width), packing);
+            for (c, want) in want.iter().enumerate() {
+                let mut got = vec![0.0; rows];
+                gather(&wide, width, c, &mut got);
+                assert_eq!(&got, want, "{width} columns, column {c}, {packing:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_spare_column_is_zeroed_again() {
+    // Seven columns as 4 + 3 padded to 4: the second pack holds the first's entries until reset.
+    let packing = Packing::padded().up_to(4);
+    let mut seen = Vec::new();
+    let mut data = vec![1.0; 5 * 7];
+    let mut block = PackMut::new(&mut data, 7);
+    let mut buffer = MemBuffer::new(pack_scratch::<f64>(5, 7, packing, |_| StackReq::EMPTY));
+    let ran = by_packs(
+        &mut block,
+        packing,
+        MemStack::new(&mut buffer),
+        |pack, _| {
+            let width = pack.width();
+            let flat = pack.into_flat();
+            seen.push(
+                flat.iter()
+                    .skip(width - 1)
+                    .step_by(width)
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            flat.fill(9.0);
+            Ok::<(), ()>(())
+        },
+    );
+    ran.unwrap();
+    assert_eq!(seen, [vec![1.0; 5], vec![0.0; 5]]);
+}
+
+#[test]
+fn no_rows_run_no_kernel_in_any_layout() {
+    let need = |width: usize| StackReq::new::<f64>(width + 4);
+    let fails = |_: PackMut<'_, f64>, _: &mut MemStack| Err::<(), _>("ran on no rows");
+    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 16];
+    for packing in PACKINGS {
+        let mut flat: [f64; 0] = [];
+        let mut rows: [[f64; 9]; 0] = [];
+        let mut pack = [0.0; 0];
+        let mut slices = vec![Vec::new(); 3];
+        let mut columns = Columns::new(&mut slices).unwrap();
+        let mut empty = PackMut::new(&mut pack, 12);
+        assert_eq!(
+            scratch_for::<f64, _>(&mut flat[..], packing, need),
+            StackReq::EMPTY
+        );
+        assert_eq!(
+            scratch_for::<f64, _>(&mut rows[..], packing, need),
+            StackReq::EMPTY
+        );
+        assert_eq!(
+            scratch_for::<f64, _>(&mut empty, packing, need),
+            StackReq::EMPTY
+        );
+        assert_eq!(pack_scratch::<f64>(0, 3, packing, need), StackReq::EMPTY);
+        assert_eq!(scratch_bound::<f64>(0, 20, packing, need), StackReq::EMPTY);
+        by_packs(&mut flat[..], packing, unaligned_empty(&mut buffer), fails).unwrap();
+        by_packs(&mut rows[..], packing, unaligned_empty(&mut buffer), fails).unwrap();
+        by_packs(&mut empty, packing, unaligned_empty(&mut buffer), fails).unwrap();
+        by_packs(&mut columns, packing, unaligned_empty(&mut buffer), fails).unwrap();
+    }
 }

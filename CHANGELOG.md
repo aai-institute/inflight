@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `pack::pack_scratch`: what `by_packs` takes for one pack of `rows` and `width` columns, without the block, built on the rule that routes it (#82).
+
+### Changed
+
+- `by_packs` copies a `Layout::Pack` wider than `max_width` in row chunks, straight into each pack and back, where it copied column by column through a staging column; its scratch has no staging column then (#82).
+- A pack's spare columns are zeroed only after the first pack, which comes in as `make_with` made it (#82).
+
+### Fixed
+
+- Zero cells ask no alignment: a one-column `ColumnMajor` or `Columns` applies on an unaligned empty stack, and `scratch_bound` for zero rows asks nothing of its own. A block of no rows, in any layout, runs no kernel and takes no scratch from `by_packs`, `scratch_for`, `pack_scratch` and `scratch_bound` (#82).
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

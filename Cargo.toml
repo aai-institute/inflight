@@ -49,3 +49,8 @@ required-features = ["pyo3"]
 name = "signal"
 harness = false
 required-features = ["pyo3"]
+
+[[bench]]
+name = "pack"
+harness = false
+required-features = ["pack"]
