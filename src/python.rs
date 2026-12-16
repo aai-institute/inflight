@@ -139,18 +139,37 @@ impl Interrupt for Limits {
 }
 
 /// Hands a call's progress to a Python callable as `progress(done, total)`, on the thread that calls [`report`](Self::report).
+///
+/// It hears one call at a time; a reused callback hears each call alone.
 pub struct ProgressCallback<S> {
     callback: Option<Py<PyAny>>,
     // Which scopes add up; `None` reports the call's own progress.
     counted: Option<fn(&S) -> bool>,
-    // A slot per summed scope; the call's own progress is the one slot.
-    seen: Mutex<Vec<Progress>>,
+    seen: Mutex<Seen>,
     // The total stated up front, else the scopes' own.
     total: Option<u64>,
+}
+
+// The call being heard, under one lock, so a report and a call that opens never see each other half done.
+#[derive(Default)]
+struct Seen {
+    // A slot per summed scope; the call's own progress is the one slot.
+    slots: Vec<Progress>,
     // Set by each progress a scope reports; nothing is handed over before the first.
-    moved: AtomicBool,
+    moved: bool,
     // What the callable was last handed in this call, so a report that restates it calls nothing.
-    reported: Mutex<Option<(u64, Option<u64>)>>,
+    reported: Option<(u64, Option<u64>)>,
+}
+
+impl Seen {
+    // A fresh slot, nothing done.
+    fn push(&mut self) -> usize {
+        self.slots.push(Progress {
+            done: 0,
+            total: None,
+        });
+        self.slots.len() - 1
+    }
 }
 
 impl<S: Reports> ProgressCallback<S> {
@@ -159,13 +178,8 @@ impl<S: Reports> ProgressCallback<S> {
         Self {
             callback: callback.map(Bound::unbind),
             counted: None,
-            seen: Mutex::new(vec![Progress {
-                done: 0,
-                total: None,
-            }]),
+            seen: Mutex::new(Seen::default()),
             total: None,
-            moved: AtomicBool::new(false),
-            reported: Mutex::new(None),
         }
     }
 
@@ -173,7 +187,6 @@ impl<S: Reports> ProgressCallback<S> {
     pub fn summing(callback: Option<Bound<'_, PyAny>>, counted: fn(&S) -> bool) -> Self {
         Self {
             counted: Some(counted),
-            seen: Mutex::new(Vec::new()),
             ..Self::new(callback)
         }
     }
@@ -195,42 +208,41 @@ impl<S: Reports> ProgressCallback<S> {
         let Some(callback) = &self.callback else {
             return Ok(());
         };
-        if !self.moved.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
         let now = {
-            let seen = lock(&self.seen);
-            match (self.counted, self.total) {
-                (None, stated) => (seen[0].done, stated.or(seen[0].total)),
-                (Some(_), Some(stated)) => (seen.iter().map(|p| p.done).sum(), Some(stated)),
-                (Some(_), None) => seen.iter().fold((0, Some(0)), |(done, total), p| {
+            let mut seen = lock(&self.seen);
+            if !std::mem::take(&mut seen.moved) {
+                return Ok(());
+            }
+            let slots = &seen.slots;
+            let now = match (self.counted, self.total) {
+                (None, stated) => (slots[0].done, stated.or(slots[0].total)),
+                (Some(_), Some(stated)) => (slots.iter().map(|p| p.done).sum(), Some(stated)),
+                (Some(_), None) => slots.iter().fold((0, Some(0)), |(done, total), p| {
                     (done + p.done, total.map(|t| t + p.total.unwrap_or(p.done)))
                 }),
+            };
+            if seen.reported.replace(now) == Some(now) {
+                return Ok(());
             }
+            now
         };
-        if lock(&self.reported).replace(now) == Some(now) {
-            return Ok(());
-        }
         callback.call1(py, now).map(drop)
     }
 
-    fn set(&self, slot: usize, progress: Progress) {
-        lock(&self.seen)[slot] = progress;
-        self.moved.store(true, Ordering::Release);
+    // A slot's progress, from what it holds; a slot a later call cleared is gone.
+    fn set(&self, slot: usize, progress: impl FnOnce(Progress) -> Option<Progress>) {
+        let mut seen = lock(&self.seen);
+        if let Some(progress) = seen.slots.get(slot).and_then(|&now| progress(now)) {
+            seen.slots[slot] = progress;
+            seen.moved = true;
+        }
     }
 
     // A scope below the call's root: counted if picked, else only looked through.
     fn open_below(&self, scope: &S) -> Opened<'_, S> {
         match self.counted {
             Some(counted) if counted(scope) => {
-                let slot = {
-                    let mut seen = lock(&self.seen);
-                    seen.push(Progress {
-                        done: 0,
-                        total: None,
-                    });
-                    seen.len() - 1
-                };
+                let slot = lock(&self.seen).push();
                 Opened::With(Box::new(Counted { owner: self, slot }))
             }
             Some(_) => Opened::With(Box::new(Below(self))),
@@ -247,19 +259,24 @@ impl<S> std::fmt::Debug for ProgressCallback<S> {
     }
 }
 
-// Asked only for a call's root: the scopes inside it open through the child it returns. A root is
-// never summed, and every call it hears reports its own progress into the one slot `report` reads.
+// Asked only for a call's root, as it never answers `Same`: the scopes inside open through the child
+// it returns. A root is never summed, and every call it hears reports its own progress into the one
+// slot `report` reads.
 impl<S: Reports> Listen<S> for ProgressCallback<S> {
     fn open(&self, _root: &S) -> Opened<'_, S> {
-        // A new call: what it reports is handed over even if the last call ended on the same numbers.
-        *lock(&self.reported) = None;
-        match (&self.callback, self.counted) {
-            (None, _) => Opened::Skip,
-            (Some(_), None) => Opened::With(Box::new(Counted {
+        if self.callback.is_none() {
+            return Opened::Skip;
+        }
+        // A new call: nothing of the last one is handed over, and what it reports is handed over
+        // even if the last call ended on the same numbers.
+        let mut seen = lock(&self.seen);
+        *seen = Seen::default();
+        match self.counted {
+            None => Opened::With(Box::new(Counted {
                 owner: self,
-                slot: 0,
+                slot: seen.push(),
             })),
-            (Some(_), Some(_)) => Opened::With(Box::new(Below(self))),
+            Some(_) => Opened::With(Box::new(Below(self))),
         }
     }
 }
@@ -284,21 +301,17 @@ impl<S: Reports> Listen<S> for Counted<'_, S> {
         self.owner.open_below(scope)
     }
     fn progress(&self, progress: Progress) {
-        self.owner.set(self.slot, progress);
+        self.owner.set(self.slot, |_| Some(progress));
     }
     // A summed scope that completes counts as done; the call's own progress stands as reported.
     fn closed(&self, closed: Closed) {
         if closed.ended == Ended::Completed && self.owner.counted.is_some() {
-            let seen = lock(&self.owner.seen)[self.slot];
-            if let Some(total) = seen.total {
-                self.owner.set(
-                    self.slot,
-                    Progress {
-                        done: total,
-                        total: Some(total),
-                    },
-                );
-            }
+            self.owner.set(self.slot, |seen| {
+                seen.total.map(|total| Progress {
+                    done: total,
+                    total: Some(total),
+                })
+            });
         }
     }
 }
