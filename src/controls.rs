@@ -117,6 +117,12 @@ impl<'c, S: Reports> Control<'c, S> {
         Self { interrupt, listen }
     }
 
+    /// Heard by `listen`, never interrupted.
+    #[must_use]
+    pub const fn listening(listen: &'c (dyn Listen<S> + 'c)) -> Self {
+        Self::new(&(), listen)
+    }
+
     /// What may interrupt the call, to pair with a token of the caller's own for an inner call.
     #[must_use]
     pub const fn interrupt(&self) -> &'c (dyn Interrupt + 'c) {
