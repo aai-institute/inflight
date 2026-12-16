@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A reused `ProgressCallback` hears each call alone. A summing one added the last call's counts to the next call's, and a report that overlapped the next call's start could hand over the last call's numbers, numbers the new call never reported, or panic. It hears one call at a time.
+- A reused `ProgressCallback` hears each call alone. A summing one added the last call's counts to the next call's, and a report that overlapped the next call's start could hand over the last call's numbers, numbers the new call never reported, or panic. If calls overlap, only the latest is heard.
 
 ## [0.7.2] - 2026-12-16
 

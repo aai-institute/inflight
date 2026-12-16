@@ -354,22 +354,79 @@ fn a_reused_callback_hears_each_call_that_ends_on_the_same_numbers() {
 }
 
 #[test]
-fn a_call_opened_inside_another_cannot_panic() {
+fn a_call_opened_inside_another_is_the_one_heard() {
     Python::initialize();
     Python::attach(|py| {
-        let (_, callback) = seen(py);
+        let (seen, callback) = seen(py);
         let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
-        // It hears one call at a time; the outer call's scope writes into slots the inner one cleared.
         let _ = run(Control::new(&(), &progress), Part::Call, |call| {
             call.within(Part::Counted, |counted| {
-                let _ = run(Control::new(&(), &progress), Part::Call, |_| {
-                    Ok::<(), Interruption>(())
+                let _ = run(Control::new(&(), &progress), Part::Call, |inner| {
+                    inner.within(Part::Counted, |counted| {
+                        counted.progress(1, Some(1));
+                        Ok::<(), Interruption>(())
+                    })
                 });
                 counted.progress(5, Some(5));
                 Ok::<(), Interruption>(())
             })
         });
         progress.report(py).unwrap();
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            [(1, Some(1))]
+        );
+    });
+}
+
+#[test]
+fn an_older_call_cannot_add_scopes_after_a_new_call_opens() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
+        let _ = run(Control::new(&(), &progress), Part::Call, |outer| {
+            outer.within(Part::Counted, |parent| {
+                let _ = run(Control::new(&(), &progress), Part::Call, |_| {
+                    Ok::<(), Interruption>(())
+                });
+                for scope in [outer, parent] {
+                    scope.within(Part::Counted, |child| {
+                        child.progress(2, Some(2));
+                        Ok::<(), Interruption>(())
+                    })?;
+                }
+                Ok::<(), Interruption>(())
+            })
+        });
+        progress.report(py).unwrap();
+        assert!(seen.is_empty().unwrap());
+    });
+}
+
+#[test]
+fn an_older_call_cannot_report_after_a_silent_call_opens() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        for progress in [
+            ProgressCallback::new(Some(callback.clone())),
+            ProgressCallback::summing(Some(callback), |part| *part == Part::Counted),
+        ] {
+            let _ = run(Control::new(&(), &progress), Part::Call, |outer| {
+                outer.within(Part::Counted, |counted| {
+                    let _ = run(Control::new(&(), &progress), Part::Call, |_| {
+                        Ok::<(), Interruption>(())
+                    });
+                    // The new call reused the root slot or cleared all summed slots.
+                    outer.progress(5, Some(5));
+                    counted.progress(5, Some(5));
+                    Ok::<(), Interruption>(())
+                })
+            });
+            progress.report(py).unwrap();
+            assert!(seen.is_empty().unwrap());
+        }
     });
 }
 
