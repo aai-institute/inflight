@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `interruptible` and `interruptible_with` resume a panic of their `work` on the caller; they waited forever for it to finish. A panic in `on_wake` interrupts `work` before it resumes; it waited on a `work` that runs until interrupted (#74).
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

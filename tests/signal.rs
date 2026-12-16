@@ -1,7 +1,9 @@
 //! Runs without the test harness: Python delivers signals only on the main thread.
 
+use std::any::Any;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
@@ -85,5 +87,43 @@ fn main() {
             stopped.load(Ordering::Relaxed),
             "the wake's error interrupted the work"
         );
+
+        // A panic in `work` resumes on the caller instead of hanging it.
+        let panic = panic_of(|| {
+            let _ = inflight::interruptible(py, |_| -> PyResult<()> { panic!("work's own panic") });
+        });
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"work's own panic"));
+
+        // A panic in `on_wake` interrupts `work`, so it resumes too instead of waiting on a `work` that never ends.
+        let panic = panic_of(|| {
+            let _ = inflight::interruptible_with(
+                py,
+                |_| panic!("wake's own panic"),
+                |control| {
+                    while control.check().is_continue() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                },
+            );
+        });
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"wake's own panic"));
     });
+}
+
+/// The panic `f` ends in, without the default hook's report of it; a hang of `f` fails the test after 5 s.
+fn panic_of(f: impl FnOnce()) -> Box<dyn Any + Send> {
+    let (finished, watched) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(Duration::from_secs(5)) {
+            eprintln!("signal: the call hung");
+            std::process::exit(1);
+        }
+    });
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    let panicked = panic::catch_unwind(AssertUnwindSafe(f));
+    panic::set_hook(hook);
+    drop(finished);
+    panicked.expect_err("f panics")
 }
