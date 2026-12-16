@@ -15,6 +15,15 @@ multiple-versions = "deny"
 multiple-versions-include-dev = true
 wildcards = "deny"
 allow-wildcard-paths = true
+skip = [
+    { crate = "equator@0.2.2", reason = "pulled by faer's nano-gemm 0.2.2; faer 0.24 also depends on equator 0.6.0 directly" },
+    { crate = "equator-macro@0.2.1", reason = "proc-macro half of the equator 0.2.2 pin above" },
+]
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained with no safe upgrade; pulled transitively via faer's gemm backend, not a direct choice" },
+]
 
 [sources]
 unknown-registry = "deny"

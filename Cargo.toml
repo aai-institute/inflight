@@ -2,7 +2,7 @@
 name = "inflight"
 version = "0.6.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["Kristof Schröder <k.schroeder@appliedai-institute.de>"]
 license = "MIT"
 readme = "README.md"
@@ -18,6 +18,9 @@ all-features = true
 
 [dependencies]
 dyn-stack = { version = "0.13.2", default-features = false, features = ["alloc"], optional = true }
+faer = { version = "0.24", optional = true, default-features = false }
+nalgebra = { version = "0.35", optional = true }
+ndarray = { version = "0.17", optional = true, default-features = false }
 pyo3 = { version = "0.29", optional = true }
 rayon = { version = "1.10", optional = true }
 
@@ -25,9 +28,13 @@ rayon = { version = "1.10", optional = true }
 rstest = { version = "0.26.1", default-features = false }
 
 [features]
+faer = ["pack", "dep:faer"]
+nalgebra = ["pack", "dep:nalgebra"]
+ndarray = ["pack", "dep:ndarray"]
+pack = ["dep:dyn-stack"]
 pyo3 = ["dep:pyo3"]
 rayon = ["dep:rayon", "dep:dyn-stack"]
-testing = ["rayon"]
+testing = ["rayon", "pack"]
 
 # Denied, not forbidden: `parallel::disjoint` and `parallel::places` alone allow it, for tasks writing
 # one shared slice.
