@@ -231,7 +231,7 @@ mod tests {
     /// Rows of computed length: row `i` holds the multiples of `i % 5` up to `i`, without zero,
     /// and `ptr[i]` where it starts.
     fn rows(threads: Threads, n: usize) -> (Vec<usize>, Vec<u32>) {
-        let row = |i: usize| (1..=i).filter(move |j| i % 5 != 0 && j % (i % 5) == 0);
+        let row = |i: usize| (1..=i).filter(move |j| !i.is_multiple_of(5) && j % (i % 5) == 0);
         let places = threads.places(0..n, 4, 1, |_, chunk, total| {
             total[0] = chunk.map(|i| row(i).count()).sum();
         });

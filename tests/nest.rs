@@ -591,7 +591,7 @@ impl Within<Named> for Counted {
         Counted::Solve
     }
     fn event(k: &u64) -> Option<u64> {
-        (k % 2 == 0).then_some(k * 10)
+        k.is_multiple_of(2).then_some(k * 10)
     }
 }
 

@@ -2,7 +2,7 @@
 name = "inflight"
 version = "0.6.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["Kristof Schröder <k.schroeder@appliedai-institute.de>"]
 license = "MIT"
 readme = "README.md"
