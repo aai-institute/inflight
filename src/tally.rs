@@ -27,30 +27,36 @@ pub struct Tally<S, F = Polled> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Polled;
 
-/// Where a [`Tally`] hands its counts: a closure, or [`Polled`] for none. Sealed.
-pub trait Push: Sync + sealed::Sealed {
-    #[doc(hidden)]
-    const PUSHES: bool;
-    #[doc(hidden)]
-    fn push(&self, done: u64, total: Option<u64>);
-}
+/// Where a [`Tally`] hands its counts: a closure, or [`Polled`] for none. Sealed, and nothing
+/// of it is callable outside the crate:
+///
+/// ```compile_fail
+/// use inflight::Push;
+/// let show = |_: u64, _: Option<u64>| {};
+/// show.push(1, None);
+/// ```
+pub trait Push: Sync + sealed::Sealed {}
 
-impl Push for Polled {
-    const PUSHES: bool = false;
-    fn push(&self, _: u64, _: Option<u64>) {}
-}
-
-impl<F: Fn(u64, Option<u64>) + Sync> Push for F {
-    const PUSHES: bool = true;
-    fn push(&self, done: u64, total: Option<u64>) {
-        self(done, total);
-    }
-}
+impl<P: Sync + sealed::Sealed> Push for P {}
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::Polled {}
-    impl<F: Fn(u64, Option<u64>) + Sync> Sealed for F {}
+    /// The hook a [`Tally`](super::Tally) calls, out of reach outside the crate.
+    pub trait Sealed {
+        const PUSHES: bool;
+        fn push(&self, done: u64, total: Option<u64>);
+    }
+
+    impl Sealed for super::Polled {
+        const PUSHES: bool = false;
+        fn push(&self, _: u64, _: Option<u64>) {}
+    }
+
+    impl<F: Fn(u64, Option<u64>) + Sync> Sealed for F {
+        const PUSHES: bool = true;
+        fn push(&self, done: u64, total: Option<u64>) {
+            self(done, total);
+        }
+    }
 }
 
 // The call being heard, under one lock, so a report and a call that opens never see each other half done.
@@ -188,9 +194,9 @@ impl<S: Reports, F: Push> Tally<S, F> {
         if let Some(progress) = progress(seen.slots[slot.index]) {
             seen.slots[slot.index] = progress;
             seen.moved = true;
-            if F::PUSHES {
+            if <F as sealed::Sealed>::PUSHES {
                 if let Some((done, total)) = seen.take(self.counted.is_some(), self.total) {
-                    self.push.push(done, total);
+                    sealed::Sealed::push(&self.push, done, total);
                 }
             }
         }
