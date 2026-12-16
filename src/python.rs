@@ -139,18 +139,57 @@ impl Interrupt for Limits {
 }
 
 /// Hands a call's progress to a Python callable as `progress(done, total)`, on the thread that calls [`report`](Self::report).
+///
+/// A reused callback hears each call alone; if calls overlap, only the latest is heard, so give
+/// overlapping calls separate callbacks.
 pub struct ProgressCallback<S> {
     callback: Option<Py<PyAny>>,
     // Which scopes add up; `None` reports the call's own progress.
     counted: Option<fn(&S) -> bool>,
-    // A slot per summed scope; the call's own progress is the one slot.
-    seen: Mutex<Vec<Progress>>,
+    seen: Mutex<Seen>,
     // The total stated up front, else the scopes' own.
     total: Option<u64>,
+}
+
+// The call being heard, under one lock, so a report and a call that opens never see each other half done.
+#[derive(Default)]
+struct Seen {
+    generation: u64,
+    // A slot per summed scope; the call's own progress is the one slot.
+    slots: Vec<Progress>,
     // Set by each progress a scope reports; nothing is handed over before the first.
-    moved: AtomicBool,
+    moved: bool,
     // What the callable was last handed in this call, so a report that restates it calls nothing.
-    reported: Mutex<Option<(u64, Option<u64>)>>,
+    reported: Option<(u64, Option<u64>)>,
+}
+
+// A later call can reuse the same index while an older listener still holds it.
+#[derive(Clone, Copy)]
+struct Slot {
+    generation: u64,
+    index: usize,
+}
+
+impl Seen {
+    fn begin_call(&mut self) -> u64 {
+        self.generation += 1;
+        self.slots.clear();
+        self.moved = false;
+        self.reported = None;
+        self.generation
+    }
+
+    // A fresh slot, nothing done.
+    fn push(&mut self) -> Slot {
+        self.slots.push(Progress {
+            done: 0,
+            total: None,
+        });
+        Slot {
+            generation: self.generation,
+            index: self.slots.len() - 1,
+        }
+    }
 }
 
 impl<S: Reports> ProgressCallback<S> {
@@ -159,13 +198,8 @@ impl<S: Reports> ProgressCallback<S> {
         Self {
             callback: callback.map(Bound::unbind),
             counted: None,
-            seen: Mutex::new(vec![Progress {
-                done: 0,
-                total: None,
-            }]),
+            seen: Mutex::new(Seen::default()),
             total: None,
-            moved: AtomicBool::new(false),
-            reported: Mutex::new(None),
         }
     }
 
@@ -173,7 +207,6 @@ impl<S: Reports> ProgressCallback<S> {
     pub fn summing(callback: Option<Bound<'_, PyAny>>, counted: fn(&S) -> bool) -> Self {
         Self {
             counted: Some(counted),
-            seen: Mutex::new(Vec::new()),
             ..Self::new(callback)
         }
     }
@@ -195,45 +228,54 @@ impl<S: Reports> ProgressCallback<S> {
         let Some(callback) = &self.callback else {
             return Ok(());
         };
-        if !self.moved.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
         let now = {
-            let seen = lock(&self.seen);
-            match (self.counted, self.total) {
-                (None, stated) => (seen[0].done, stated.or(seen[0].total)),
-                (Some(_), Some(stated)) => (seen.iter().map(|p| p.done).sum(), Some(stated)),
-                (Some(_), None) => seen.iter().fold((0, Some(0)), |(done, total), p| {
+            let mut seen = lock(&self.seen);
+            if !std::mem::take(&mut seen.moved) {
+                return Ok(());
+            }
+            let slots = &seen.slots;
+            let now = match (self.counted, self.total) {
+                (None, stated) => (slots[0].done, stated.or(slots[0].total)),
+                (Some(_), Some(stated)) => (slots.iter().map(|p| p.done).sum(), Some(stated)),
+                (Some(_), None) => slots.iter().fold((0, Some(0)), |(done, total), p| {
                     (done + p.done, total.map(|t| t + p.total.unwrap_or(p.done)))
                 }),
+            };
+            if seen.reported.replace(now) == Some(now) {
+                return Ok(());
             }
+            now
         };
-        if lock(&self.reported).replace(now) == Some(now) {
-            return Ok(());
-        }
         callback.call1(py, now).map(drop)
     }
 
-    fn set(&self, slot: usize, progress: Progress) {
-        lock(&self.seen)[slot] = progress;
-        self.moved.store(true, Ordering::Release);
+    // A slot's progress, from what it holds; a slot a later call cleared is gone.
+    fn set(&self, slot: Slot, progress: impl FnOnce(Progress) -> Option<Progress>) {
+        let mut seen = lock(&self.seen);
+        if slot.generation != seen.generation {
+            return;
+        }
+        if let Some(progress) = progress(seen.slots[slot.index]) {
+            seen.slots[slot.index] = progress;
+            seen.moved = true;
+        }
     }
 
     // A scope below the call's root: counted if picked, else only looked through.
-    fn open_below(&self, scope: &S) -> Opened<'_, S> {
+    fn open_below(&self, generation: u64, scope: &S) -> Opened<'_, S> {
         match self.counted {
             Some(counted) if counted(scope) => {
-                let slot = {
-                    let mut seen = lock(&self.seen);
-                    seen.push(Progress {
-                        done: 0,
-                        total: None,
-                    });
-                    seen.len() - 1
-                };
+                let mut seen = lock(&self.seen);
+                if generation != seen.generation {
+                    return Opened::Skip;
+                }
+                let slot = seen.push();
                 Opened::With(Box::new(Counted { owner: self, slot }))
             }
-            Some(_) => Opened::With(Box::new(Below(self))),
+            Some(_) => Opened::With(Box::new(Below {
+                owner: self,
+                generation,
+            })),
             None => Opened::Skip,
         }
     }
@@ -247,58 +289,65 @@ impl<S> std::fmt::Debug for ProgressCallback<S> {
     }
 }
 
-// Asked only for a call's root: the scopes inside it open through the child it returns. A root is
-// never summed, and every call it hears reports its own progress into the one slot `report` reads.
+// Asked only for a call's root, as it never answers `Same`: the scopes inside open through the child
+// it returns. A root is never summed, and every call it hears reports its own progress into the one
+// slot `report` reads.
 impl<S: Reports> Listen<S> for ProgressCallback<S> {
     fn open(&self, _root: &S) -> Opened<'_, S> {
-        // A new call: what it reports is handed over even if the last call ended on the same numbers.
-        *lock(&self.reported) = None;
-        match (&self.callback, self.counted) {
-            (None, _) => Opened::Skip,
-            (Some(_), None) => Opened::With(Box::new(Counted {
+        if self.callback.is_none() {
+            return Opened::Skip;
+        }
+        // A new call: nothing of the last one is handed over, and what it reports is handed over
+        // even if the last call ended on the same numbers.
+        let mut seen = lock(&self.seen);
+        let generation = seen.begin_call();
+        match self.counted {
+            None => Opened::With(Box::new(Counted {
                 owner: self,
-                slot: 0,
+                slot: seen.push(),
             })),
-            (Some(_), Some(_)) => Opened::With(Box::new(Below(self))),
+            Some(_) => Opened::With(Box::new(Below {
+                owner: self,
+                generation,
+            })),
         }
     }
 }
 
 // A scope between the call and the counted ones: it only looks further down.
-struct Below<'p, S>(&'p ProgressCallback<S>);
+struct Below<'p, S> {
+    owner: &'p ProgressCallback<S>,
+    generation: u64,
+}
 
 impl<S: Reports> Listen<S> for Below<'_, S> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
-        self.0.open_below(scope)
+        self.owner.open_below(self.generation, scope)
     }
 }
 
 // A counted scope's progress, in its slot; a scope that completes counts as done.
 struct Counted<'p, S> {
     owner: &'p ProgressCallback<S>,
-    slot: usize,
+    slot: Slot,
 }
 
 impl<S: Reports> Listen<S> for Counted<'_, S> {
     fn open(&self, scope: &S) -> Opened<'_, S> {
-        self.owner.open_below(scope)
+        self.owner.open_below(self.slot.generation, scope)
     }
     fn progress(&self, progress: Progress) {
-        self.owner.set(self.slot, progress);
+        self.owner.set(self.slot, |_| Some(progress));
     }
     // A summed scope that completes counts as done; the call's own progress stands as reported.
     fn closed(&self, closed: Closed) {
         if closed.ended == Ended::Completed && self.owner.counted.is_some() {
-            let seen = lock(&self.owner.seen)[self.slot];
-            if let Some(total) = seen.total {
-                self.owner.set(
-                    self.slot,
-                    Progress {
-                        done: total,
-                        total: Some(total),
-                    },
-                );
-            }
+            self.owner.set(self.slot, |seen| {
+                seen.total.map(|total| Progress {
+                    done: total,
+                    total: Some(total),
+                })
+            });
         }
     }
 }

@@ -75,7 +75,7 @@ let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &(
 Two types turn a Python function's keyword arguments into inflight:
 
 - `Limits::new(timeout)?` is a token that interrupts any computation after `timeout` seconds, raising `TimeoutError`; a bad `timeout` is a `ValueError`.
-- `ProgressCallback::new(progress)` is a listener that hands the call's own progress to a Python `progress(done, total)`, and `ProgressCallback::summing(progress, |scope| ..)` the summed progress of the scopes it picks; `.with_total(total)` states the total, for a caller that knows it before its stages start. Call its `report(py)` from `interruptible_with`'s hook, on one thread; it calls Python only once a scope has reported, never twice in a call with the same numbers, and does nothing without a callable.
+- `ProgressCallback::new(progress)` is a listener that hands the call's own progress to a Python `progress(done, total)`, and `ProgressCallback::summing(progress, |scope| ..)` the summed progress of the scopes it picks; `.with_total(total)` states the total, for a caller that knows it before its stages start. Call its `report(py)` from `interruptible_with`'s hook, on one thread; it calls Python only once a scope has reported, never twice in a call with the same numbers, and does nothing without a callable. A reused callback hears each call alone; if calls overlap, only the latest is heard, so give overlapping calls separate callbacks.
 
 ```rust
 let limits = inflight::Limits::new(timeout)?;
