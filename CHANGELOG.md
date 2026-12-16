@@ -7,18 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-16
+
 ### Added
 
-- `pack::pack_scratch`: what `by_packs` takes for one pack of `rows` and `width` columns, without the block, built on the rule that routes it (#82).
+- `pack::pack_scratch`: what `by_packs` takes for one pack of `rows` and `width` columns, without the block, built on the rule that routes it (#83).
 
 ### Changed
 
-- `by_packs` copies a `Layout::Pack` wider than `max_width` in row chunks, straight into each pack and back, where it copied column by column through a staging column; its scratch has no staging column then (#82).
-- A pack's spare columns are zeroed only after the first pack, which comes in as `make_with` made it (#82).
+- `by_packs` copies a `Layout::Pack` wider than `max_width` in row chunks, straight into each pack and back, where it copied column by column through a staging column; its scratch has no staging column then (#83).
+- A pack's spare columns are zeroed only after the first pack, which comes in as `make_with` made it (#83).
 
 ### Fixed
 
-- Zero cells ask no alignment: a one-column `ColumnMajor` or `Columns` applies on an unaligned empty stack, and `scratch_bound` for zero rows asks nothing of its own. A block of no rows, in any layout, runs no kernel and takes no scratch from `by_packs`, `scratch_for`, `pack_scratch` and `scratch_bound` (#82).
+- Zero cells ask no alignment: a one-column `ColumnMajor` or `Columns` applies on an unaligned empty stack, and `scratch_bound` for zero rows asks nothing of its own. A block of no rows, in any layout, runs no kernel and takes no scratch from `by_packs`, `scratch_for`, `pack_scratch` and `scratch_bound` (#83).
 
 ## [0.7.0] - 2026-12-16
 
@@ -140,7 +142,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/aai-institute/inflight/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/aai-institute/inflight/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/aai-institute/inflight/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/aai-institute/inflight/compare/v0.5.0...v0.6.0
