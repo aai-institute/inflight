@@ -145,7 +145,10 @@ pub struct ProgressCallback<S> {
     counted: Option<fn(&S) -> bool>,
     // A slot per summed scope; the call's own progress is the one slot.
     seen: Mutex<Vec<Progress>>,
-    moved: AtomicBool,
+    // The total stated up front, else the scopes' own.
+    total: Option<u64>,
+    // What the callable was last handed, so a report that moved nothing calls nothing.
+    reported: Mutex<Option<(u64, Option<u64>)>>,
 }
 
 impl<S: Reports> ProgressCallback<S> {
@@ -158,16 +161,26 @@ impl<S: Reports> ProgressCallback<S> {
                 done: 0,
                 total: None,
             }]),
-            moved: AtomicBool::new(false),
+            total: None,
+            reported: Mutex::new(None),
         }
     }
 
-    /// The summed progress of every scope `counted` picks, at any depth, instead; the total grows as such scopes start.
+    /// The summed progress of every scope `counted` picks, at any depth, instead; the total grows as such scopes start, unless [`with_total`](Self::with_total) states it.
     pub fn summing(callback: Option<Bound<'_, PyAny>>, counted: fn(&S) -> bool) -> Self {
         Self {
             counted: Some(counted),
             seen: Mutex::new(Vec::new()),
             ..Self::new(callback)
+        }
+    }
+
+    /// The same listener, reporting `total` as the total from the first call, whatever the scopes state: for a caller that knows the work in all before its stages start, so a progress bar never runs backwards.
+    #[must_use]
+    pub fn with_total(self, total: u64) -> Self {
+        Self {
+            total: Some(total),
+            ..self
         }
     }
 
@@ -179,9 +192,6 @@ impl<S: Reports> ProgressCallback<S> {
         let Some(callback) = &self.callback else {
             return Ok(());
         };
-        if !self.moved.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
         let (done, total) = {
             let seen = lock(&self.seen);
             match self.counted {
@@ -191,12 +201,15 @@ impl<S: Reports> ProgressCallback<S> {
                 }),
             }
         };
-        callback.call1(py, (done, total)).map(drop)
+        let now = (done, self.total.or(total));
+        if lock(&self.reported).replace(now) == Some(now) {
+            return Ok(());
+        }
+        callback.call1(py, now).map(drop)
     }
 
     fn set(&self, slot: usize, progress: Progress) {
         lock(&self.seen)[slot] = progress;
-        self.moved.store(true, Ordering::Release);
     }
 
     // A scope below the call's root: counted if picked, else only looked through.

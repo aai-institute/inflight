@@ -163,3 +163,53 @@ fn without_a_callable_nothing_is_called() {
         assert!(progress.report(py).is_ok());
     });
 }
+
+#[test]
+fn a_stated_total_holds_from_the_first_report_as_stages_start() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let progress =
+            ProgressCallback::summing(Some(callback), |part| *part == Part::Counted).with_total(14);
+        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+            call.within(Part::Counted, |first| {
+                first.progress(3, Some(7));
+                progress.report(py).unwrap();
+                Ok::<(), Interruption>(())
+            })?;
+            call.within(Part::Counted, |second| {
+                second.progress(2, Some(7));
+                progress.report(py).unwrap();
+                Ok::<(), Interruption>(())
+            })
+        });
+        progress.report(py).unwrap();
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            [(3, Some(14)), (9, Some(14)), (14, Some(14))]
+        );
+    });
+}
+
+#[test]
+fn a_stage_that_ends_where_it_reported_calls_nothing_more() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (seen, callback) = seen(py);
+        let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
+        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+            call.within(Part::Counted, |counted| {
+                counted.progress(4, Some(4));
+                progress.report(py).unwrap();
+                counted.progress(4, Some(4));
+                Ok::<(), Interruption>(())
+            })
+        });
+        // The scope's own last report and its completion both restate (4, 4).
+        progress.report(py).unwrap();
+        assert_eq!(
+            seen.extract::<Vec<(u64, Option<u64>)>>().unwrap(),
+            [(4, Some(4))]
+        );
+    });
+}
