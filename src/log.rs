@@ -369,9 +369,10 @@ where
                 ended: closed.ended,
                 elapsed: closed.elapsed,
             };
+            // A closing names its scope; its opening said the rest.
             let record = self
                 .log
-                .record(self.level, self.depth, line, self.text.clone());
+                .record(self.level, self.depth, line, closed.name.to_string());
             self.write(record);
         }
         let Some(parent) = self.parent else { return };

@@ -82,7 +82,7 @@ fn call(threshold: Level) -> Vec<String> {
 fn a_threshold_keeps_lines_at_or_below_it() {
     assert_eq!(
         call(Level::Info),
-        ["call", "  start", "  careful", "call done"]
+        ["call", "  start", "  careful", "step done"]
     );
     assert_eq!(
         call(Level::Trace),
@@ -93,9 +93,9 @@ fn a_threshold_keeps_lines_at_or_below_it() {
             "    careful",
             "    inner",
             "      iteration",
-            "    inner done",
-            "  part 1 done",
-            "call done"
+            "    step done",
+            "  step done",
+            "step done"
         ]
     );
 }
@@ -129,7 +129,7 @@ fn scopes_on_other_threads_come_out_whole() {
         assert!(block[1..51]
             .iter()
             .all(|l| l.trim().starts_with(&format!("{k}."))));
-        assert_eq!(block[51].trim(), format!("part {k} done"));
+        assert_eq!(block[51].trim(), "step done");
     }
 }
 
