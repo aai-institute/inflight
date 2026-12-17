@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::controls::{Control, Interrupt};
+use crate::log::Level;
 use crate::{Halt, Interrupting, Interruption, Outcome};
 
 /// An algorithm's scopes, and the events that happen inside them.
@@ -14,6 +15,11 @@ pub trait Reports: 'static {
     /// The scope's name, the same for every scope of its kind, such as `"sweep"` for every
     /// `Sweep { block }`.
     fn name(&self) -> &'static str;
+
+    /// How much of a log the scope's lines belong to; [`Level::Info`] unless the vocabulary says.
+    fn level(&self) -> Level {
+        Level::Info
+    }
 }
 
 /// A vocabulary that reads another's scopes and events as its own; an event read as `None` is
@@ -23,6 +29,11 @@ pub trait Within<I: Reports>: Reports {
     fn scope(inner: &I) -> Self;
     /// The inner event as one of this vocabulary, if it is kept.
     fn event(inner: &I::Event) -> Option<Self::Event>;
+
+    /// The level an inner event at `inner` has in this vocabulary; unchanged unless it says.
+    fn level_of(inner: Level) -> Level {
+        inner
+    }
 }
 
 /// Every vocabulary reads itself unchanged.
@@ -85,6 +96,17 @@ pub trait Listen<S: Reports>: Sync {
     /// Something the algorithm reports.
     fn event(&self, _event: &S::Event) {}
 
+    /// Whether it hears an event at `level`; asked before the event is built, so an event it does
+    /// not hear costs one branch.
+    fn hears(&self, _level: Level) -> bool {
+        true
+    }
+
+    /// Something the algorithm reports at `level`; [`event`](Self::event) unless it says.
+    fn event_at(&self, _level: Level, event: &S::Event) {
+        self.event(event);
+    }
+
     /// The scope ended; called once, last.
     fn closed(&self, _closed: Closed) {}
 }
@@ -136,6 +158,12 @@ macro_rules! forwards {
             fn event(&self, event: &S::Event) {
                 (**self).event(event)
             }
+            fn hears(&self, level: Level) -> bool {
+                (**self).hears(level)
+            }
+            fn event_at(&self, level: Level, event: &S::Event) {
+                (**self).event_at(level, event)
+            }
             fn closed(&self, closed: Closed) {
                 (**self).closed(closed)
             }
@@ -179,6 +207,17 @@ impl<S: Reports, A: Listen<S>, B: Listen<S>> Listen<S> for (A, B) {
     fn event(&self, event: &S::Event) {
         self.0.event(event);
         self.1.event(event);
+    }
+    fn hears(&self, level: Level) -> bool {
+        self.0.hears(level) || self.1.hears(level)
+    }
+    fn event_at(&self, level: Level, event: &S::Event) {
+        if self.0.hears(level) {
+            self.0.event_at(level, event);
+        }
+        if self.1.hears(level) {
+            self.1.event_at(level, event);
+        }
     }
     fn closed(&self, closed: Closed) {
         // Each hears its close even if the other panics, so a recording's tree stays whole.
@@ -372,9 +411,24 @@ impl<'s, S: Reports> Scope<'s, S> {
 
     /// Reports the event `event` builds, building it only if something hears it.
     pub fn event(&self, event: impl FnOnce() -> S::Event) {
+        self.event_at(Level::Info, event);
+    }
+
+    /// Reports the event `event` builds at `level`, building it only if something hears that
+    /// level: below every listener's threshold, it costs one branch.
+    pub fn event_at(&self, level: Level, event: impl FnOnce() -> S::Event) {
         if let Some(listener) = self.listener() {
-            listener.event(&event());
+            if listener.hears(level) {
+                listener.event_at(level, &event());
+            }
         }
+    }
+
+    /// Whether anything hears an event at `level` here: for a caller that would otherwise compute
+    /// facts for several events.
+    pub fn hears(&self, level: Level) -> bool {
+        self.listener()
+            .is_some_and(|listener| listener.hears(level))
     }
 
     /// A safe point, where the call's control may interrupt it.
@@ -520,8 +574,14 @@ impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
         self.0.progress(progress.done, progress.total);
     }
     fn event(&self, event: &I::Event) {
+        self.event_at(Level::Info, event);
+    }
+    fn hears(&self, level: Level) -> bool {
+        self.0.hears(<S as Within<I>>::level_of(level))
+    }
+    fn event_at(&self, level: Level, event: &I::Event) {
         if let Some(event) = S::event(event) {
-            self.0.event(|| event);
+            self.0.event_at(<S as Within<I>>::level_of(level), || event);
         }
     }
     fn closed(&self, closed: Closed) {

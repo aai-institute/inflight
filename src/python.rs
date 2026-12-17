@@ -1,12 +1,19 @@
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 use pyo3::exceptions::{PyInterruptedError, PyKeyboardInterrupt, PyTimeoutError, PyValueError};
+use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 use pyo3::{Bound, Py, PyAny, PyErr, PyResult, Python};
 
-use crate::{Deadline, Flag, Interrupt, Interruption, Listen, Opened, Reports, Tally};
+use crate::log::{Bar, Log, Record, Sink};
+use crate::observe::lock;
+use crate::{
+    Control, Deadline, Flag, Interrupt, Interruption, Level, Listen, Opened, Reports, Tally,
+};
 
 /// How long a signal may wait for the main thread to notice it.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
@@ -199,4 +206,183 @@ impl<S: Reports> Listen<S> for ProgressCallback<S> {
             Some(_) => self.tally.open(root),
         }
     }
+}
+
+/// How long a bar waits before it draws, so a short call draws nothing: tqdm's `delay`.
+const BAR_DELAY: f64 = 0.5;
+
+/// Python's level for `level`: `WARNING`, `INFO`, `DEBUG`, and 5, unnamed, for trace.
+#[must_use]
+pub const fn python_level(level: Level) -> u32 {
+    match level {
+        Level::Warn => 30,
+        Level::Info => 20,
+        Level::Debug => 10,
+        Level::Trace => 5,
+    }
+}
+
+/// A call's log into a Python logger, and its bars on the console: lines and bar changes queue up
+/// on whichever thread reports them, and [`drain`](Self::drain) hands them to `logging` and to
+/// `tqdm` on the thread that holds the GIL.
+pub struct Console {
+    logger: Py<PyAny>,
+    threshold: Option<Level>,
+    bars: bool,
+    lines: Mutex<Vec<Record>>,
+    changes: Mutex<Vec<(u64, Bar)>>,
+    drawn: Mutex<BTreeMap<u64, Py<PyAny>>>,
+}
+
+impl Console {
+    /// Into the logger `name`; its effective level is the threshold. Bars draw at `INFO` or below
+    /// on a terminal or in a notebook.
+    ///
+    /// # Errors
+    /// Python's, importing `logging` or reading the logger.
+    pub fn new(py: Python<'_>, name: &str) -> PyResult<Self> {
+        let logger = py.import("logging")?.call_method1("getLogger", (name,))?;
+        let effective: u32 = logger.call_method0("getEffectiveLevel")?.extract()?;
+        let threshold = [Level::Trace, Level::Debug, Level::Info, Level::Warn]
+            .into_iter()
+            .find(|&level| python_level(level) >= effective);
+        let bars = threshold >= Some(Level::Info) && interactive(py)?;
+        Ok(Self {
+            logger: logger.unbind(),
+            threshold,
+            bars,
+            lines: Mutex::new(Vec::new()),
+            changes: Mutex::new(Vec::new()),
+            drawn: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Hands what queued up to `logging` and `tqdm`; meant for [`interruptible_with`]'s `on_wake`.
+    ///
+    /// # Errors
+    /// A handler's or tqdm's exception.
+    pub fn drain(&self, py: Python<'_>) -> PyResult<()> {
+        let lines = std::mem::take(&mut *lock(&self.lines));
+        let logger = self.logger.bind(py);
+        for record in lines {
+            logger.call_method1("log", (python_level(record.level), record.to_string()))?;
+        }
+        let changes = std::mem::take(&mut *lock(&self.changes));
+        let mut drawn = lock(&self.drawn);
+        for (id, change) in changes {
+            match change {
+                Bar::Opened { text, total } => {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("total", total)?;
+                    kwargs.set_item("desc", text)?;
+                    kwargs.set_item("delay", BAR_DELAY)?;
+                    kwargs.set_item("leave", false)?;
+                    let tqdm = py.import("tqdm.auto")?.getattr("tqdm")?;
+                    drawn.insert(id, tqdm.call((), Some(&kwargs))?.unbind());
+                }
+                Bar::Moved { done } => {
+                    if let Some(bar) = drawn.get(&id) {
+                        let bar = bar.bind(py);
+                        let n: u64 = bar.getattr("n")?.extract()?;
+                        if done > n {
+                            bar.call_method1("update", (done - n,))?;
+                        }
+                    }
+                }
+                Bar::Closed => {
+                    if let Some(bar) = drawn.remove(&id) {
+                        bar.bind(py).call_method0("close")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Console {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Console")
+            .field("threshold", &self.threshold)
+            .field("bars", &self.bars)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Sink for Console {
+    fn threshold(&self) -> Option<Level> {
+        self.threshold
+    }
+    fn record(&self, record: Record) {
+        lock(&self.lines).push(record);
+    }
+    fn draws_bars(&self) -> bool {
+        self.bars
+    }
+    fn bar(&self, id: u64, bar: Bar) {
+        lock(&self.changes).push((id, bar));
+    }
+}
+
+/// Whether stderr is a terminal or the call runs in a notebook.
+fn interactive(py: Python<'_>) -> PyResult<bool> {
+    let sys = py.import("sys")?;
+    if sys.getattr("modules")?.contains("ipykernel")? {
+        return Ok(true);
+    }
+    let stderr = sys.getattr("stderr")?;
+    Ok(!stderr.is_none() && stderr.call_method0("isatty")?.extract()?)
+}
+
+/// Runs `work` as [`interruptible_with`] does, under a `timeout` in seconds, its log going to the
+/// logger `logger` at that logger's level, with bars at `INFO` on a terminal or in a notebook, the
+/// log's lines kept above them: the whole Python side of an instrumented call.
+///
+/// # Errors
+/// The signal handler's exception, a handler's, a `ValueError` for a bad `timeout`, else `work`'s
+/// error.
+pub fn logged<S, T>(
+    py: Python<'_>,
+    logger: &str,
+    timeout: Option<f64>,
+    work: impl FnOnce(Control<'_, S>) -> PyResult<T> + Send,
+) -> PyResult<T>
+where
+    S: Reports + std::fmt::Display,
+    S::Event: std::fmt::Display,
+    T: Send,
+{
+    let limits = Limits::new(timeout)?;
+    let console = Console::new(py, logger)?;
+    // While bars draw, the console's handlers write through tqdm, so lines stay above the bars.
+    let redirect = match console.bars {
+        true => {
+            let logging = py.import("logging")?;
+            let loggers = vec![logging.getattr("root")?, console.logger.bind(py).clone()];
+            let redirect = py
+                .import("tqdm.contrib.logging")?
+                .call_method1("logging_redirect_tqdm", (loggers,))?;
+            redirect.call_method0("__enter__")?;
+            Some(redirect)
+        }
+        false => None,
+    };
+    let result = interruptible_with(
+        py,
+        |py| console.drain(py),
+        |flag| {
+            let interrupt = (&limits, flag);
+            let log = Log::new(&console);
+            let listen: &dyn Listen<S> = match &log {
+                Some(log) => log,
+                None => &(),
+            };
+            work(Control::new(&interrupt, listen))
+        },
+    );
+    if let Some(redirect) = redirect {
+        let none = py.None();
+        redirect.call_method1("__exit__", (&none, &none, &none))?;
+    }
+    result
 }

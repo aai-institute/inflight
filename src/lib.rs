@@ -7,6 +7,7 @@
 
 mod controls;
 mod listeners;
+pub mod log;
 mod observe;
 #[cfg(feature = "pack")]
 pub mod pack;
@@ -18,12 +19,15 @@ mod tally;
 
 pub use controls::{Control, Deadline, Flag, Interrupt};
 pub use listeners::{Collect, Rule, Timings};
+pub use log::Level;
 pub use observe::{
     hear, run, run_fallible, try_run, Closed, Ended, Listen, Opened, Progress, Reports, Scope,
     Within,
 };
 #[cfg(feature = "pyo3")]
-pub use python::{interruptible, interruptible_with, Limits, ProgressCallback};
+pub use python::{
+    interruptible, interruptible_with, logged, python_level, Console, Limits, ProgressCallback,
+};
 pub use tally::{Count, Polled, Tally};
 
 /// Why a call was interrupted.

@@ -1,6 +1,6 @@
 [package]
 name = "inflight"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Kristof Schröder <k.schroeder@appliedai-institute.de>"]
@@ -23,6 +23,7 @@ nalgebra = { version = "0.35", optional = true }
 ndarray = { version = "0.17", optional = true, default-features = false }
 pyo3 = { version = "0.29", optional = true }
 rayon = { version = "1.10", optional = true }
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 rstest = { version = "0.26.1", default-features = false }
@@ -34,6 +35,7 @@ ndarray = ["pack", "dep:ndarray"]
 pack = ["dep:dyn-stack"]
 pyo3 = ["dep:pyo3"]
 rayon = ["dep:rayon", "dep:dyn-stack"]
+tracing = ["dep:tracing"]
 testing = ["rayon", "pack"]
 
 # Denied, not forbidden: `parallel::disjoint` and `parallel::places` alone allow it, for tasks writing
