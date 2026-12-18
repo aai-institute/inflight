@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -217,6 +217,10 @@ struct Node<'l, 'n> {
     children: Mutex<Children>,
     // Its bar, once it states a total.
     bar: OnceLock<Option<u64>>,
+    // Whether it reported progress of its own, which its bar then shows alone.
+    own: AtomicBool,
+    // The most its bar has shown: a bar never moves back.
+    shown_done: AtomicU64,
 }
 
 impl<'l, 'n> Node<'l, 'n> {
@@ -251,6 +255,45 @@ impl<'l, 'n> Node<'l, 'n> {
             thread: thread::current().id(),
             children: Mutex::new(Children::default()),
             bar: OnceLock::new(),
+            own: AtomicBool::new(false),
+            shown_done: AtomicU64::new(0),
+        }
+    }
+
+    fn draws_bar(&self) -> bool {
+        self.log.bars && self.shown && self.level <= Level::Info
+    }
+
+    // A hidden scope's progress: drawn at the nearest scope that draws bars, unless a scope on the
+    // way, or that one, counts its own work (a single solve's bar shows its LSMR's residual, a
+    // batch's its columns; setup's its domains, not each domain's factorization).
+    fn rolled_up(&self, progress: Progress) {
+        if self.own.load(Ordering::Relaxed) {
+            return;
+        }
+        match (self.draws_bar(), self.parent) {
+            (true, _) => self.draw(progress),
+            (false, Some(parent)) => parent.rolled_up(progress),
+            (false, None) => {}
+        }
+    }
+
+    fn draw(&self, progress: Progress) {
+        let Some(total) = progress.total else { return };
+        let id = *self.bar.get_or_init(|| {
+            let id = self.log.next_bar.fetch_add(1, Ordering::Relaxed);
+            let text = self.text.clone();
+            self.log.sink.bar(id, Bar::Opened { text, total });
+            Some(id)
+        });
+        let before = self.shown_done.fetch_max(progress.done, Ordering::Relaxed);
+        if let (Some(id), true) = (id, progress.done > before) {
+            self.log.sink.bar(
+                id,
+                Bar::Moved {
+                    done: progress.done,
+                },
+            );
         }
     }
 
@@ -327,23 +370,14 @@ where
     }
 
     fn progress(&self, progress: Progress) {
-        if !self.log.bars || !self.shown || self.level > Level::Info {
+        if !self.log.bars {
             return;
         }
-        let Some(total) = progress.total else { return };
-        let id = *self.bar.get_or_init(|| {
-            let id = self.log.next_bar.fetch_add(1, Ordering::Relaxed);
-            let text = self.text.clone();
-            self.log.sink.bar(id, Bar::Opened { text, total });
-            Some(id)
-        });
-        if let Some(id) = id {
-            self.log.sink.bar(
-                id,
-                Bar::Moved {
-                    done: progress.done,
-                },
-            );
+        self.own.store(true, Ordering::Relaxed);
+        match (self.draws_bar(), self.parent) {
+            (true, _) => self.draw(progress),
+            (false, Some(parent)) => parent.rolled_up(progress),
+            (false, None) => {}
         }
     }
 

@@ -211,6 +211,9 @@ impl<S: Reports> Listen<S> for ProgressCallback<S> {
 /// How long a bar waits before it draws, so a short call draws nothing: tqdm's `delay`.
 const BAR_DELAY: f64 = 0.5;
 
+/// What a bar shows: its scope's wording, the share done, and the time spent and left.
+const BAR_FORMAT: &str = "{desc}: {percentage:3.0f}%|{bar}| [{elapsed}<{remaining}]";
+
 /// Python's level for `level`: `WARNING`, `INFO`, `DEBUG`, and 5, unnamed, for trace.
 #[must_use]
 pub const fn python_level(level: Level) -> u32 {
@@ -228,7 +231,9 @@ pub const fn python_level(level: Level) -> u32 {
 pub struct Console {
     logger: Py<PyAny>,
     threshold: Option<Level>,
-    bars: bool,
+    /// `tqdm.auto.tqdm`, where bars draw: at `INFO` or below, on a terminal or in a notebook, with
+    /// tqdm installed.
+    bars: Option<Py<PyAny>>,
     lines: Mutex<Vec<Record>>,
     changes: Mutex<Vec<(u64, Bar)>>,
     drawn: Mutex<BTreeMap<u64, Py<PyAny>>>,
@@ -236,7 +241,7 @@ pub struct Console {
 
 impl Console {
     /// Into the logger `name`; its effective level is the threshold. Bars draw at `INFO` or below
-    /// on a terminal or in a notebook.
+    /// on a terminal or in a notebook, where tqdm is installed; without it the lines still go out.
     ///
     /// # Errors
     /// Python's, importing `logging` or reading the logger.
@@ -246,7 +251,14 @@ impl Console {
         let threshold = [Level::Trace, Level::Debug, Level::Info, Level::Warn]
             .into_iter()
             .find(|&level| python_level(level) >= effective);
-        let bars = threshold >= Some(Level::Info) && interactive(py)?;
+        let bars = match threshold >= Some(Level::Info) && interactive(py)? {
+            true => py
+                .import("tqdm.auto")
+                .and_then(|auto| auto.getattr("tqdm"))
+                .ok()
+                .map(Bound::unbind),
+            false => None,
+        };
         Ok(Self {
             logger: logger.unbind(),
             threshold,
@@ -263,12 +275,32 @@ impl Console {
     /// A handler's or tqdm's exception.
     pub fn drain(&self, py: Python<'_>) -> PyResult<()> {
         let lines = std::mem::take(&mut *lock(&self.lines));
-        let logger = self.logger.bind(py);
-        for record in lines {
-            logger.call_method1("log", (python_level(record.level), record.to_string()))?;
+        let mut drawn = lock(&self.drawn);
+        if !lines.is_empty() {
+            let logger = self.logger.bind(py);
+            let write = |lines: Vec<Record>| {
+                lines.into_iter().try_for_each(|record| {
+                    let level = python_level(record.level);
+                    logger
+                        .call_method1("log", (level, record.to_string()))
+                        .map(drop)
+                })
+            };
+            match (&self.bars, drawn.is_empty()) {
+                // The bars cleared while the application's handlers write, redrawn after: the
+                // lines stay above the bars and no handler is replaced.
+                (Some(tqdm), false) => {
+                    let mode = tqdm.bind(py).call_method0("external_write_mode")?;
+                    mode.call_method0("__enter__")?;
+                    let written = write(lines);
+                    let none = py.None();
+                    mode.call_method1("__exit__", (&none, &none, &none))?;
+                    written?;
+                }
+                _ => write(lines)?,
+            }
         }
         let changes = std::mem::take(&mut *lock(&self.changes));
-        let mut drawn = lock(&self.drawn);
         for (id, change) in changes {
             match change {
                 Bar::Opened { text, total } => {
@@ -277,8 +309,12 @@ impl Console {
                     kwargs.set_item("desc", text)?;
                     kwargs.set_item("delay", BAR_DELAY)?;
                     kwargs.set_item("leave", false)?;
-                    let tqdm = py.import("tqdm.auto")?.getattr("tqdm")?;
-                    drawn.insert(id, tqdm.call((), Some(&kwargs))?.unbind());
+                    // A share, not a count: a bar's units are the scope's own (columns, or a
+                    // residual's way to `tol`), which its wording names.
+                    kwargs.set_item("bar_format", BAR_FORMAT)?;
+                    if let Some(tqdm) = &self.bars {
+                        drawn.insert(id, tqdm.bind(py).call((), Some(&kwargs))?.unbind());
+                    }
                 }
                 Bar::Moved { done } => {
                     if let Some(bar) = drawn.get(&id) {
@@ -304,7 +340,7 @@ impl std::fmt::Debug for Console {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Console")
             .field("threshold", &self.threshold)
-            .field("bars", &self.bars)
+            .field("bars", &self.bars.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -317,7 +353,7 @@ impl Sink for Console {
         lock(&self.lines).push(record);
     }
     fn draws_bars(&self) -> bool {
-        self.bars
+        self.bars.is_some()
     }
     fn bar(&self, id: u64, bar: Bar) {
         lock(&self.changes).push((id, bar));
@@ -336,7 +372,8 @@ fn interactive(py: Python<'_>) -> PyResult<bool> {
 
 /// Runs `work` as [`interruptible_with`] does, under a `timeout` in seconds, its log going to the
 /// logger `logger` at that logger's level, with bars at `INFO` on a terminal or in a notebook, the
-/// log's lines kept above them: the whole Python side of an instrumented call.
+/// log's lines kept above them without touching the application's handlers: the whole Python side
+/// of an instrumented call.
 ///
 /// # Errors
 /// The signal handler's exception, a handler's, a `ValueError` for a bad `timeout`, else `work`'s
@@ -354,20 +391,7 @@ where
 {
     let limits = Limits::new(timeout)?;
     let console = Console::new(py, logger)?;
-    // While bars draw, the console's handlers write through tqdm, so lines stay above the bars.
-    let redirect = match console.bars {
-        true => {
-            let logging = py.import("logging")?;
-            let loggers = vec![logging.getattr("root")?, console.logger.bind(py).clone()];
-            let redirect = py
-                .import("tqdm.contrib.logging")?
-                .call_method1("logging_redirect_tqdm", (loggers,))?;
-            redirect.call_method0("__enter__")?;
-            Some(redirect)
-        }
-        false => None,
-    };
-    let result = interruptible_with(
+    interruptible_with(
         py,
         |py| console.drain(py),
         |flag| {
@@ -379,10 +403,5 @@ where
             };
             work(Control::new(&interrupt, listen))
         },
-    );
-    if let Some(redirect) = redirect {
-        let none = py.None();
-        redirect.call_method1("__exit__", (&none, &none, &none))?;
-    }
-    result
+    )
 }

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Mutex;
 
-use inflight::log::{Log, Record, Sink};
+use inflight::log::{Bar, Log, Record, Sink};
 use inflight::{run, Control, Level, Reports};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,4 +141,65 @@ fn an_event_below_the_threshold_is_never_built() {
         call.event_at(Level::Debug, || unreachable!("built below the threshold"));
         Ok(())
     });
+}
+
+struct Bars(Mutex<Vec<Bar>>);
+
+impl Sink for Bars {
+    fn threshold(&self) -> Option<Level> {
+        Some(Level::Info)
+    }
+    fn record(&self, _: Record) {}
+    fn draws_bars(&self) -> bool {
+        true
+    }
+    fn bar(&self, _: u64, bar: Bar) {
+        self.0.lock().unwrap().push(bar);
+    }
+}
+
+// Two hidden runs report under a shown scope, the second starting lower: its bar shows the runs'
+// progress and never moves back.
+fn bars(own: bool) -> Vec<Bar> {
+    let sink = Bars(Mutex::new(Vec::new()));
+    let log = Log::new(&sink).unwrap();
+    let _ = run(Control::listening(&log), Step::Call, |call| {
+        if own {
+            call.progress(0, Some(2));
+        }
+        for done in [[3, 6], [2, 9]] {
+            call.within(Step::Inner, |inner| {
+                for &d in &done {
+                    inner.progress(d, Some(10));
+                    // Counted by the scope above it, which reports its own: never drawn.
+                    inner.within(Step::Inner, |below| {
+                        below.progress(1, Some(1_000));
+                        Ok::<(), inflight::Interruption>(())
+                    })?;
+                }
+                Ok::<(), inflight::Interruption>(())
+            })?;
+        }
+        Ok(())
+    });
+    drop(log);
+    sink.0.into_inner().unwrap()
+}
+
+#[test]
+fn a_hidden_scope_progress_draws_at_the_nearest_bar_without_its_own() {
+    let moved = |bars: &[Bar]| -> Vec<u64> {
+        bars.iter()
+            .filter_map(|b| match b {
+                Bar::Moved { done } => Some(*done),
+                _ => None,
+            })
+            .collect()
+    };
+    let rolled = bars(false);
+    assert!(matches!(rolled[0], Bar::Opened { total: 10, .. }));
+    assert_eq!(moved(&rolled), [3, 6, 9]);
+    let own = bars(true);
+    assert!(matches!(own[0], Bar::Opened { total: 2, .. }));
+    assert_eq!(moved(&own), [] as [u64; 0]);
 }
