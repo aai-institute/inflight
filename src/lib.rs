@@ -7,6 +7,7 @@
 
 mod controls;
 mod count;
+pub mod each;
 mod listeners;
 mod observe;
 #[cfg(feature = "pack")]

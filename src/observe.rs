@@ -587,6 +587,11 @@ pub struct Work<'w, S: Reports> {
 }
 
 impl<'w, S: Reports> Work<'w, S> {
+    // The scope that counts.
+    pub(crate) fn scope(&self) -> &'w Scope<'w, S> {
+        self.scope
+    }
+
     /// `by` more units done.
     pub fn advance(&self, by: usize) {
         self.scope.advance(by as u64, Some(self.total));

@@ -42,6 +42,14 @@ testing = ["rayon", "pack"]
 unsafe_code = "deny"
 
 [[test]]
+name = "each"
+required-features = ["testing"]
+
+[[test]]
+name = "one_thread_starts_no_pool"
+required-features = ["rayon"]
+
+[[test]]
 name = "python"
 required-features = ["pyo3"]
 

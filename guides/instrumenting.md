@@ -132,6 +132,8 @@ Inside a scope you have these calls:
 |---|---|
 | `scope.within(child, \|child\| ..)` | Run a part with its own start and end. |
 | `scope.count(total, "unit")` | This scope's count of a known total, stated as none done. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
+| `scope.each("unit", items)` | The scope's work as items, each one unit and each after a safe point: `try_map`, `try_for_each`; `.named(\|index, item\| child)` runs each in a part; `.in_parallel(threads)` on a pool; `.prepare_serially(..).in_parallel(threads)` in two steps. |
+| `count.each(items)` | A count's work as items of unequal size, run the same way: you state the total with `scope.count(total, "unit")` and advance it as each item gets done. |
 | `scope.progress(done, total)`, `scope.advance(by, total)` | Set or add to a count whose total is unknown or grows; `total` is `Option<u64>`. |
 | `scope.converge(tol)` | An iterative scope's convergence. The `Target` it returns takes each error estimate, `estimate(e)`. It does not add up across scopes, and may go back. |
 | `scope.info(\|\| event)`, `warn`, `debug`, `trace` | Report an event at that level. The closure runs only if someone hears the level. `scope.event(level, \|\| event)` takes a level decided at run time. |
@@ -218,7 +220,7 @@ In return, inflight guarantees:
 
 Where to put them:
 
-- Scopes and their counts are `Sync`: blocks run in parallel each call `blocks.within(..)` from their own thread, which counts finished blocks in order.
+- Scopes and their counts are `Sync`: blocks run in parallel each call `blocks.within(..)` from their own thread, which counts finished blocks in order. `call.each("blocks", ..).in_parallel(threads)` does that on a rayon pool, and stops starting blocks once one fails.
 - **Keep scopes out of hot loops.** Passing a scope into a per-pivot loop cost approx-chol 2–3% of its instructions, even with no listener. Run the hot loop in chunks, and report and check between chunks:
 
   ```rust
@@ -234,5 +236,5 @@ Where to put them:
 
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap, at its level. Callers who want less set a coarser threshold; nobody can get more than you report.
-- Many short tasks: one scope for the scheduler, its count advanced a chunk at a time, and a lazy event, rather than a scope per task.
+- Many short tasks: one scope for the scheduler, its count advanced a chunk at a time, and a lazy event, rather than a scope per task. `each` checks before every item, so it suits items of a microsecond or more.
 - **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind a microsecond of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.
