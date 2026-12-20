@@ -28,16 +28,18 @@ pub fn solve<'c>(
     control: impl Into<ControlRef<'c, SolveScope>>,
 ) -> Result<Outcome<Solution>, SolveError> {
     inflight::try_run(control, SolveScope::Solve, |call| {
-        call.within(SolveScope::Sweep { block }, |sweep| {
-            sweep.progress(done, Some(n));
-            sweep.trace(|| SolveEvent::Step { residual });  // built only if heard
-            sweep.check()?;                                  // a safe point
+        let blocks = call.count(n_blocks, "blocks");                  // states its total as it opens
+        blocks.within(SolveScope::Sweep { block }, |sweep| {          // a part, counted once it completes
+            sweep.trace(|| SolveEvent::Step { residual });            // built only if heard
+            sweep.check()?;                                           // a safe point
             Ok(())
         })?;
         Ok(solution)
     })
 }
 ```
+
+An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a bar shows as the way to `tol`.
 
 A scope ends as its closure returns: completed, interrupted, failed or unwound. An error that carries an interruption (`SolveError: Interrupting`) makes the call `Outcome::Interrupted` with that reason; any other error is returned as is. `run` is the same for a body whose only error is an interruption, `run_fallible` for one whose error is `Halt<E>`, `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [`guides/instrumenting.md`](guides/instrumenting.md).
 
@@ -61,7 +63,7 @@ match outcome {
 }
 ```
 
-Tokens implement `Interrupt`, one method, `check`. Listeners implement only the `Listen` methods they need: `event`, `progress`, `closed`, `hears`, which says which levels of events it hears, and `open`, which decides what hears a scope that starts. A `Control` takes any number of each. Also included:
+Tokens implement `Interrupt`, one method, `check`. Listeners implement only the `Listen` methods they need: `event`, `counting`, `progress`, `converge`, `closed`, `hears`, which says which levels of events it hears, and `open`, which decides what hears a scope that starts. A `Control` takes any number of each. Also included:
 
 - `Flag` and `Deadline` interrupt any computation.
 - `Timings` sums the time spent per scope name, and `Collect` keeps the events a closure picks.

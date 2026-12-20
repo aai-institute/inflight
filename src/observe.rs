@@ -73,6 +73,16 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
+/// How close an iterative scope is to converging: its latest `estimate` of the error, and the `tol`
+/// it stops at. Unlike a [`Progress`], it does not add up across scopes, and it may go back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Convergence {
+    /// The latest estimate of the error.
+    pub estimate: f64,
+    /// The error at which it stops.
+    pub tol: f64,
+}
+
 /// How a scope ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
@@ -105,8 +115,14 @@ pub trait Listen<S: Reports>: Sync {
         Opened::Same
     }
 
+    /// The unit the scope counts in, stated once as its count opens, before its first progress.
+    fn counting(&self, _unit: &'static str) {}
+
     /// The scope's latest progress.
     fn progress(&self, _progress: Progress) {}
+
+    /// The scope's latest convergence.
+    fn converge(&self, _convergence: Convergence) {}
 
     /// Whether it hears an event at `level`; asked before the event is built, so an event no
     /// listener hears costs one branch.
@@ -165,8 +181,14 @@ macro_rules! forwards {
             fn open(&self, scope: &S) -> Opened<'_, S> {
                 (**self).open(scope)
             }
+            fn counting(&self, unit: &'static str) {
+                (**self).counting(unit)
+            }
             fn progress(&self, progress: Progress) {
                 (**self).progress(progress)
+            }
+            fn converge(&self, convergence: Convergence) {
+                (**self).converge(convergence)
             }
             fn hears(&self, level: Level) -> bool {
                 (**self).hears(level)
@@ -211,9 +233,17 @@ impl<S: Reports, A: Listen<S>, B: Listen<S>> Listen<S> for (A, B) {
             (Some(a), Some(b)) => Opened::With(Box::new((a, b))),
         }
     }
+    fn counting(&self, unit: &'static str) {
+        self.0.counting(unit);
+        self.1.counting(unit);
+    }
     fn progress(&self, progress: Progress) {
         self.0.progress(progress);
         self.1.progress(progress);
+    }
+    fn converge(&self, convergence: Convergence) {
+        self.0.converge(convergence);
+        self.1.converge(convergence);
     }
     fn hears(&self, level: Level) -> bool {
         self.0.hears(level) || self.1.hears(level)
@@ -397,7 +427,23 @@ impl<'s, S: Reports> Scope<'s, S> {
         self.nest(|control| call(control, root, body).0)
     }
 
-    /// Reports how far this scope got; a later `advance` adds to it.
+    /// This scope's count of `total` units of work, each a `unit` ("domains", "vertices"): the
+    /// total is stated now, as none done, and the [`Work`] it returns counts them.
+    pub fn count(&self, total: usize, unit: &'static str) -> Work<'_, S> {
+        self.counting(unit);
+        let total = total as u64;
+        self.progress(0, Some(total));
+        Work { scope: self, total }
+    }
+
+    fn counting(&self, unit: &'static str) {
+        if let Some(listener) = self.listener() {
+            listener.counting(unit);
+        }
+    }
+
+    /// Reports how far this scope got; a later `advance` adds to it. For a total that is unknown
+    /// or grows: [`count`](Self::count) states a known one once.
     pub fn progress(&self, done: u64, total: Option<u64>) {
         self.report(|_| done, total);
     }
@@ -407,12 +453,26 @@ impl<'s, S: Reports> Scope<'s, S> {
         self.report(|done| done + by, total);
     }
 
-    // Under the lock, so reports reach the listener in the order they were counted.
+    // Under the lock, so reports reach the listener in the order they were counted. Unheard, a
+    // count is kept by no one: its threads share no lock.
     fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>) {
+        let Some(listener) = self.listener() else {
+            return;
+        };
         let mut done = lock(&self.done);
         *done = next(*done);
+        listener.progress(Progress { done: *done, total });
+    }
+
+    /// This scope's convergence to `tol`, for an iterative scope whose work is not a count of
+    /// units: the [`Target`] it returns takes each error estimate.
+    pub fn converge(&self, tol: f64) -> Target<'_, S> {
+        Target { scope: self, tol }
+    }
+
+    fn estimate(&self, convergence: Convergence) {
         if let Some(listener) = self.listener() {
-            listener.progress(Progress { done: *done, total });
+            listener.converge(convergence);
         }
     }
 
@@ -520,6 +580,87 @@ impl<'s, S: Reports> Scope<'s, S> {
     }
 }
 
+/// A scope's count of a known total, from [`Scope::count`]. It reports from any thread, in order.
+pub struct Work<'w, S: Reports> {
+    scope: &'w Scope<'w, S>,
+    total: u64,
+}
+
+impl<'w, S: Reports> Work<'w, S> {
+    /// `by` more units done.
+    pub fn advance(&self, by: usize) {
+        self.scope.advance(by as u64, Some(self.total));
+    }
+
+    /// Every unit done, whatever was counted so far.
+    pub fn complete(&self) {
+        self.scope.progress(self.total, Some(self.total));
+    }
+
+    /// Runs `body` as the part `scope` that is one unit, counted once it returns `Ok`.
+    ///
+    /// # Errors
+    /// `body`'s error.
+    pub fn within<R, E: Interrupting>(
+        &self,
+        scope: S,
+        body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let done = self.scope.within(scope, body)?;
+        self.advance(1);
+        Ok(done)
+    }
+}
+
+impl<S: Reports> Clone for Work<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Reports> Copy for Work<'_, S> {}
+
+impl<S: Reports> std::fmt::Debug for Work<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Work")
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A scope's convergence to a tolerance, from [`Scope::converge`].
+#[must_use = "a target reports nothing until it takes an estimate"]
+pub struct Target<'t, S: Reports> {
+    scope: &'t Scope<'t, S>,
+    tol: f64,
+}
+
+impl<S: Reports> Target<'_, S> {
+    /// The latest error estimate, which stops at the tolerance; it may go back.
+    pub fn estimate(&self, estimate: f64) {
+        self.scope.estimate(Convergence {
+            estimate,
+            tol: self.tol,
+        });
+    }
+}
+
+impl<S: Reports> Clone for Target<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Reports> Copy for Target<'_, S> {}
+
+impl<S: Reports> std::fmt::Debug for Target<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("tol", &self.tol)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: Reports> Drop for Scope<'_, S> {
     fn drop(&mut self) {
         let Some(heard) = &self.heard else {
@@ -591,8 +732,14 @@ impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
     fn open(&self, inner: &I) -> Opened<'_, I> {
         join(&self.0, inner)
     }
+    fn counting(&self, unit: &'static str) {
+        self.0.counting(unit);
+    }
     fn progress(&self, progress: Progress) {
         self.0.progress(progress.done, progress.total);
+    }
+    fn converge(&self, convergence: Convergence) {
+        self.0.estimate(convergence);
     }
     fn hears(&self, level: Level) -> bool {
         self.0.hears(S::event_level(level))
