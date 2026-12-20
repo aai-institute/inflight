@@ -218,7 +218,7 @@ solve(&mut blocks, &Control::new().observed_by(&log))?;
 
 - **Lines never interleave.** Lines from the thread that opened the call are written as they happen. A scope opened on another thread, or beside a sibling still open, is held and written whole as it closes.
 - **Bars.** With `bars`, each scope at `Info` that has a reading gets a bar: the sink hears `Bar::Opened` with the scope's name, which labels the bar under the line that words the scope, then its readings, and `Bar::Closed`. A scope's reading is its own count once it reports one, else the convergence reported in it or rising from an open part, else its parts' counts summed, a part being a child at a finer level. A count draws a share and the time left at the whole count's pace; a convergence draws the way from its first estimate to `tol` on a log scale, and may go back.
-- **`tracing`.** With the `tracing` feature, `log::Spans::new(target)` reports the call as `tracing` spans and events at their levels, its scopes' readings as span fields.
+- **`tracing`.** With the `tracing` feature, `log::Spans::new(target)` reports the call as `tracing` spans and events at their levels, its scopes' readings as span fields; with `console`, `log::console()` draws them on stderr as the log, with bars on a terminal. Filter the registry, not the layer alone.
 
 ## Python
 

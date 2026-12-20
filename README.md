@@ -95,6 +95,16 @@ Each scope at `Info` that counts its work or converges gets a bar, by one rule: 
 
 - `log::Log::new(sink, threshold, bars)` is a listener that writes into a `log::Sink` of your own, one `Record` per line and each bar's changes. A worker thread's scopes are held and written whole as they close, so parallel parts never interleave.
 - With the `tracing` feature, `log::Spans::new("mylib")` reports the call as `tracing` spans and events under that target, at their levels; pass it to a plain entry point's call, `ControlRef::listening(&Spans::new("mylib"))`: where no subscriber keeps any of it, the call opens nothing.
+- With the `console` feature, `log::console()` is a `tracing-subscriber` layer that writes those spans to stderr as the log, with bars on a terminal:
+
+  ```rust
+  use tracing_subscriber::{filter::Targets, prelude::*};
+
+  let filter = Targets::new().with_target("mylib", tracing::Level::INFO);
+  tracing_subscriber::registry().with(filter).with(inflight::log::console()).init();
+  ```
+
+  Filter the registry, not the layer alone: `tracing` places an event under its parent span only where the layer sees that span.
 
 ## Python (`pyo3` feature)
 

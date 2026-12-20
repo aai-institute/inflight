@@ -24,6 +24,8 @@ ndarray = { version = "0.17", optional = true, default-features = false }
 pyo3 = { version = "0.29", optional = true }
 rayon = { version = "1.10", optional = true }
 tracing = { version = "0.1.41", optional = true, default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.19", optional = true, default-features = false, features = ["registry", "std"] }
+indicatif = { version = "0.18", optional = true }
 
 [dev-dependencies]
 rstest = { version = "0.26.1", default-features = false }
@@ -37,6 +39,8 @@ pyo3 = ["dep:pyo3"]
 rayon = ["dep:rayon", "dep:dyn-stack"]
 # A call's log as `tracing` spans and events, for a library's plain entry points.
 tracing = ["dep:tracing"]
+# A `tracing` layer that draws the log's tree and its bars on the terminal, for an application.
+console = ["tracing", "dep:tracing-subscriber", "dep:indicatif"]
 testing = ["rayon", "pack"]
 
 # Denied, not forbidden: `parallel::disjoint` and `parallel::places` alone allow it, for tasks writing

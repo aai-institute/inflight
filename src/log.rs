@@ -24,6 +24,11 @@ mod spans;
 #[cfg(feature = "tracing")]
 pub use spans::Spans;
 
+#[cfg(feature = "console")]
+mod console;
+#[cfg(feature = "console")]
+pub use console::{console, Console};
+
 /// What a line of the log is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
@@ -503,6 +508,139 @@ impl<'k> Node<'k> {
 #[cfg(feature = "tracing")]
 pub(crate) const STEPS: u64 = 1000;
 
+// What a sink that draws bars shares: when a bar draws, in which shape, and what it holds.
+#[cfg(feature = "console")]
+pub(crate) mod drawing {
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::time::{Duration, Instant};
+
+    use super::Bar;
+
+    /// How long a bar waits before it draws, so a short call draws nothing.
+    pub(crate) const DELAY: Duration = Duration::from_millis(500);
+
+    /// Which of a sink's formats a bar draws with.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Shape {
+        /// A share of a known total, with the time left.
+        Count,
+        /// A count whose total is unknown.
+        OpenCount,
+        /// An estimate's way to its tolerance, no time left.
+        Converging,
+    }
+
+    /// A convergence bar's label: `estimate 3.1e-5, tol 1e-8`.
+    pub(crate) struct Label {
+        pub(crate) estimate: f64,
+        pub(crate) tol: f64,
+    }
+
+    impl fmt::Display for Label {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "estimate {:.1e}, tol {:.0e}", self.estimate, self.tol)
+        }
+    }
+
+    /// A bar a sink knows of: its scope's name, which labels it, since when the scope is open,
+    /// and, once drawn, the sink's bar `B` and the shape it draws.
+    pub(crate) struct Drawn<B> {
+        pub(crate) name: &'static str,
+        pub(crate) opened: Instant,
+        pub(crate) bar: Option<(B, Shape)>,
+        // The latest reading that came before the delay, until it is drawn.
+        waiting: Option<Bar>,
+    }
+
+    /// What a bar's change asks of the sink.
+    pub(crate) enum Step<'d, B> {
+        /// Nothing yet.
+        Wait,
+        /// Close this bar.
+        Close(B),
+        /// Draw the reading on `drawn`'s bar, made anew in `shape` where it has none; `old`, of
+        /// another shape, closed first.
+        Draw {
+            drawn: &'d mut Drawn<B>,
+            shape: Shape,
+            old: Option<B>,
+        },
+    }
+
+    /// A sink's bars, by id.
+    pub(crate) struct Bars<B>(HashMap<u64, Drawn<B>>);
+
+    impl<B> Default for Bars<B> {
+        fn default() -> Self {
+            Self(HashMap::new())
+        }
+    }
+
+    impl<B> Bars<B> {
+        /// The readings that came before their bars' [`DELAY`], once it has passed, in the bars'
+        /// order: each is a change for the sink to draw now, since its scope may report nothing
+        /// more for long.
+        pub(crate) fn due(&mut self) -> Vec<(u64, Bar)> {
+            let mut due: Vec<_> = self
+                .0
+                .iter_mut()
+                .filter(|(_, drawn)| drawn.opened.elapsed() >= DELAY)
+                .filter_map(|(&id, drawn)| Some((id, drawn.waiting.take()?)))
+                .collect();
+            due.sort_by_key(|&(id, _)| id);
+            due
+        }
+
+        /// Bar `id`'s change: an opening is kept, a closing hands its bar back, and a reading
+        /// draws once its scope has been open for [`DELAY`]; one that comes sooner is kept, and
+        /// is [`due`](Self::due) then.
+        pub(crate) fn change(&mut self, id: u64, change: &Bar) -> Step<'_, B> {
+            let shape = match change {
+                Bar::Opened { name, elapsed, .. } => {
+                    let opened = Instant::now()
+                        .checked_sub(*elapsed)
+                        .unwrap_or_else(Instant::now);
+                    let (name, bar, waiting) = (*name, None, None);
+                    let drawn = Drawn {
+                        name,
+                        opened,
+                        bar,
+                        waiting,
+                    };
+                    self.0.insert(id, drawn);
+                    return Step::Wait;
+                }
+                Bar::Closed => {
+                    return match self.0.remove(&id).and_then(|drawn| drawn.bar) {
+                        Some((bar, _)) => Step::Close(bar),
+                        None => Step::Wait,
+                    };
+                }
+                Bar::Count { total: Some(_), .. } => Shape::Count,
+                Bar::Count { total: None, .. } => Shape::OpenCount,
+                Bar::Converging { .. } => Shape::Converging,
+            };
+            match self.0.get_mut(&id) {
+                Some(drawn) if drawn.opened.elapsed() >= DELAY => {
+                    drawn.waiting = None;
+                    // A bar whose shape changed is drawn anew.
+                    let old = drawn
+                        .bar
+                        .take_if(|(_, was)| *was != shape)
+                        .map(|(old, _)| old);
+                    Step::Draw { drawn, shape, old }
+                }
+                Some(drawn) => {
+                    drawn.waiting = Some(change.clone());
+                    Step::Wait
+                }
+                None => Step::Wait,
+            }
+        }
+    }
+}
+
 // The estimate's way from `first` down to `tol`, on a log scale, in `[0, 1]`.
 pub(crate) fn share(first: f64, estimate: f64, tol: f64) -> f64 {
     if estimate <= tol {
@@ -537,6 +675,32 @@ mod tests {
             Seconds(std::time::Duration::from_nanos(999_600)).to_string(),
             "1.0 ms"
         );
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn a_reading_that_came_before_the_delay_is_due_once_the_delay_has_passed() {
+        use super::drawing::{Bars, Step, DELAY};
+        use super::Bar;
+
+        let mut bars = Bars::<()>::default();
+        let opened = Bar::Opened {
+            name: "phase",
+            text: "phase: 3 parts".into(),
+            elapsed: std::time::Duration::ZERO,
+        };
+        let stated = Bar::Count {
+            done: 0,
+            total: Some(3),
+        };
+        assert!(matches!(bars.change(0, &opened), Step::Wait));
+        assert!(matches!(bars.change(0, &stated), Step::Wait));
+        assert_eq!(bars.due(), []);
+        std::thread::sleep(DELAY);
+        // Its scope reports nothing more for a long while: the bar draws what it stated.
+        assert_eq!(bars.due(), [(0, stated.clone())]);
+        assert!(matches!(bars.change(0, &stated), Step::Draw { .. }));
+        assert_eq!(bars.due(), []);
     }
 
     #[test]
