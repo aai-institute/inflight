@@ -29,10 +29,18 @@ impl inflight::Reports for SolveScope {
             Self::Smoothing(inner) => inner.name(),
         }
     }
+    fn level(&self) -> Level {
+        match self {
+            Self::Solve => Level::Info,
+            Self::Sweep { .. } => Level::Debug,
+            Self::Smoothing(_) => Level::Trace,
+        }
+    }
 }
 ```
 
 - Events are owned values. Building one costs nothing when no listener hears it (step 4).
+- `level` says how fine a scope is, by granularity: `Info` for the call and its phases, `Debug` for the parts inside a phase, `Trace` per iteration. It is `Info` unless you say. An event's level is given where it is reported: `Warn` for a fact the caller should know (a clamp, a direction left unidentified), `Info` for what the call read and made, finer for what a part saw.
 - `name` is the same for every scope of a kind: `Sweep { block }` is `"sweep"` for every block. Listeners such as `Timings` sum under it.
 - Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. A listener written for one then cannot be passed to the other.
 - An entry point that reports nothing and only checks still names its call, with a unit struct whose `Event` is `std::convert::Infallible`:
@@ -104,7 +112,7 @@ inflight::try_run(control, SolveScope::Solve, |call| {
             for step in 0..10 {
                 residual /= 2.0;
                 sweep.progress(step + 1, Some(10));
-                sweep.event(|| SolveEvent::Step { residual });
+                sweep.trace(|| SolveEvent::Step { residual });
                 sweep.check()?;                             // a safe point: the call may be interrupted here
             }
             Ok::<_, SolveError>(residual)
@@ -118,14 +126,15 @@ inflight::try_run(control, SolveScope::Solve, |call| {
 
 The second argument names the call: it is the root scope, and `call` is its side.
 
-Inside a scope you have six calls:
+Inside a scope you have these calls:
 
 | Call | Meaning |
 |---|---|
 | `scope.within(child, \|child\| ..)` | Run a part with its own start and end. |
 | `scope.progress(done, total)` | Set how far this scope got. `total` is `Option<u64>`. |
 | `scope.advance(by, total)` | Add `by` to this scope's progress; reports from several threads stay in order. |
-| `scope.event(\|\| event)` | Report an event. The closure runs only if someone listens. |
+| `scope.info(\|\| event)`, `warn`, `debug`, `trace` | Report an event at that level. The closure runs only if someone hears the level. `scope.event(level, \|\| event)` takes a level decided at run time. |
+| `scope.hears(level)` | Whether anyone hears `level`, for work done only to report (a summary over a chunk). |
 | `scope.check()?` | A safe point. Returns `Err(Interruption)` if the call's control interrupts it; tokens answer with `ControlFlow`, and inflight turns a `Break` into this `Err` so that it sits next to your own `?`. |
 | `scope.nest(\|control\| inner(control))` | Run an instrumented inner algorithm inside this scope (step 6). |
 
@@ -156,7 +165,7 @@ pub fn iterate<'c>(
             state.x /= 2.0;
             state.k += 1;
             let residual = state.x;
-            call.event(|| SolveEvent::Step { residual });
+            call.trace(|| SolveEvent::Step { residual });
             call.check()?;
         }
         Ok(())
@@ -178,6 +187,9 @@ impl inflight::Within<SmoothScope> for SolveScope {
     }
     fn event(inner: &SmoothEvent) -> Option<SolveEvent> {
         Some(SolveEvent::Smoothing(inner.clone()))       // `None` drops a chatty event
+    }
+    fn event_level(_inner: Level) -> Level {
+        Level::Trace                                     // its events sit below your phases
     }
 }
 
@@ -214,12 +226,12 @@ Where to put them:
       pivot(n);                                  // no scope in here
       done += n;
       elimination.progress(done, Some(total));
-      elimination.event(|| FactorizationEvent::Fill { entries: stored() });
+      elimination.debug(|| FactorizationEvent::Fill { entries: stored() });
       elimination.check()?;
   }
   ```
 
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
-- Report at the finest grain that is still cheap. Callers who want less ignore what they don't need; nobody can get more than you report.
+- Report at the finest grain that is still cheap, at its level. Callers who want less set a coarser threshold; nobody can get more than you report.
 - Many short tasks: one scope for the scheduler with `advance(1, ..)` and a lazy `event`, rather than a scope per task.
 - **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind a microsecond of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.

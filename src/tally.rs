@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use crate::observe::{lock, Closed, Ended, Listen, Opened, Progress, Reports};
+use crate::observe::{lock, Closed, Ended, Level, Listen, Opened, Progress, Reports};
 
 /// What a [`Tally`] hands over: `(done, total)`, the total as its counting mode computes it, and
 /// `None` while a call's own progress states none.
@@ -266,6 +266,9 @@ struct Below<'p, S, F> {
 }
 
 impl<S: Reports, F: Push> Listen<S> for Below<'_, S, F> {
+    fn hears(&self, _level: Level) -> bool {
+        false
+    }
     fn open(&self, scope: &S) -> Opened<'_, S> {
         self.owner.open_below(self.generation, scope)
     }
@@ -278,6 +281,9 @@ struct Counted<'p, S, F> {
 }
 
 impl<S: Reports, F: Push> Listen<S> for Counted<'_, S, F> {
+    fn hears(&self, _level: Level) -> bool {
+        false
+    }
     fn open(&self, scope: &S) -> Opened<'_, S> {
         self.owner.open_below(self.slot.generation, scope)
     }

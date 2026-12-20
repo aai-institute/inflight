@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::controls::{Flag, Interrupt};
-use crate::observe::{lock, Closed, Listen, Reports};
+use crate::observe::{lock, Closed, Level, Listen, Reports};
 use crate::Interruption;
 
 /// The time spent in each kind of scope, summed per [`Reports::name`]; scopes that run at once
@@ -28,6 +28,9 @@ impl Timings {
 }
 
 impl<S: Reports> Listen<S> for Timings {
+    fn hears(&self, _level: Level) -> bool {
+        false
+    }
     fn closed(&self, closed: Closed) {
         *lock(&self.0).entry(closed.name).or_default() += closed.elapsed;
     }
@@ -58,7 +61,7 @@ impl<T, F> Collect<T, F> {
 }
 
 impl<S: Reports, T: Send, F: Fn(&S::Event) -> Option<T> + Sync> Listen<S> for Collect<T, F> {
-    fn event(&self, event: &S::Event) {
+    fn event(&self, _level: Level, event: &S::Event) {
         if let Some(kept) = (self.pick)(event) {
             lock(&self.kept).push(kept);
         }
@@ -100,7 +103,7 @@ impl<F> Rule<F> {
 }
 
 impl<S: Reports, F: Fn(&S::Event) -> bool + Sync> Listen<S> for Rule<F> {
-    fn event(&self, event: &S::Event) {
+    fn event(&self, _level: Level, event: &S::Event) {
         if self.flag.check().is_continue() && (self.decide)(event) {
             self.flag.raise(self.interruption());
         }

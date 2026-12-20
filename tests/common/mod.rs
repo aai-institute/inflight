@@ -9,7 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use inflight::{
-    Closed, Ended, Interrupt, Interrupting, Interruption, Listen, Opened, Progress, Reports, Within,
+    Closed, Ended, Interrupt, Interrupting, Interruption, Level, Listen, Opened, Progress, Reports,
+    Within,
 };
 
 /// A scope named by its string, reporting numbered events: the vocabulary most tests need.
@@ -233,7 +234,7 @@ where
             progress,
         });
     }
-    fn event(&self, event: &V::Event) {
+    fn event(&self, _level: Level, event: &V::Event) {
         if let Some(event) = S::event(event) {
             self.send(Message::Event { id: self.id, event });
         }
@@ -289,7 +290,7 @@ impl<S: Reports> Listen<S> for AsOne {
     fn progress(&self, progress: Progress) {
         self.progress.lock().unwrap().push(progress);
     }
-    fn event(&self, _: &S::Event) {
+    fn event(&self, _level: Level, _: &S::Event) {
         self.events.fetch_add(1, Ordering::Relaxed);
     }
     fn closed(&self, _: Closed) {

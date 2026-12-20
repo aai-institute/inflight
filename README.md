@@ -21,6 +21,7 @@ A computation names what it reports with two enums, its scopes and its events, a
 impl inflight::Reports for SolveScope {
     type Event = SolveEvent;
     fn name(&self) -> &'static str { .. }                  // "solve", "sweep", ..
+    fn level(&self) -> Level { .. }                        // Info for a phase, Debug for its parts
 }
 
 pub fn solve<'c>(
@@ -29,7 +30,7 @@ pub fn solve<'c>(
     inflight::try_run(control, SolveScope::Solve, |call| {
         call.within(SolveScope::Sweep { block }, |sweep| {
             sweep.progress(done, Some(n));
-            sweep.event(|| SolveEvent::Step { residual });  // built only if someone listens
+            sweep.trace(|| SolveEvent::Step { residual });  // built only if heard
             sweep.check()?;                                  // a safe point
             Ok(())
         })?;
@@ -60,7 +61,7 @@ match outcome {
 }
 ```
 
-Tokens implement `Interrupt`, one method, `check`. Listeners implement only the `Listen` methods they need: `event`, `progress`, `closed`, and `open`, which decides what hears a scope that starts. A `Control` takes any number of each. Also included:
+Tokens implement `Interrupt`, one method, `check`. Listeners implement only the `Listen` methods they need: `event`, `progress`, `closed`, `hears`, which says which levels of events it hears, and `open`, which decides what hears a scope that starts. A `Control` takes any number of each. Also included:
 
 - `Flag` and `Deadline` interrupt any computation.
 - `Timings` sums the time spent per scope name, and `Collect` keeps the events a closure picks.

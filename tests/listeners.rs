@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use inflight::{
-    hear, run, Closed, Collect, ControlRef, Ended, Flag, Interrupt, Interruption, Listen, Opened,
-    Outcome, Progress, Reports, Rule, Timings,
+    hear, run, Closed, Collect, ControlRef, Ended, Flag, Interrupt, Interruption, Level, Listen,
+    Opened, Outcome, Progress, Reports, Rule, Timings,
 };
 mod common;
 use common::{AsOne, CountsChecks, Named, Recorder, CALL};
@@ -21,9 +21,9 @@ fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {
     });
     let outcome = run(ControlRef::new(&budget, &budget), CALL, |call| {
         call.within(Named("first"), |first| {
-            first.event(|| 0);
+            first.event(Level::Info, || 0);
             first.check()?;
-            first.event(|| 0);
+            first.event(Level::Info, || 0);
             first.check()
         })?;
         panic!("the second event interrupted the call");
@@ -62,10 +62,10 @@ fn timings_sum_each_kind_of_scope_under_its_name() {
 fn collect_keeps_the_events_it_picks_from_every_scope() {
     let collect = Collect::new(|event: &u64| (event % 2 == 1).then_some(*event));
     run(ControlRef::new(&(), &collect), CALL, |call| {
-        call.event(|| 1);
+        call.event(Level::Info, || 1);
         call.within(Named("block"), |block| {
-            block.event(|| 2);
-            block.event(|| 3);
+            block.event(Level::Info, || 2);
+            block.event(Level::Info, || 3);
             Ok(())
         })
     });
@@ -106,8 +106,8 @@ impl<S: Reports, L: Listen<S>> Listen<S> for Wrap<L> {
     fn progress(&self, progress: Progress) {
         self.0.progress(progress)
     }
-    fn event(&self, event: &S::Event) {
-        self.0.event(event)
+    fn event(&self, _level: Level, event: &S::Event) {
+        self.0.event(_level, event)
     }
     fn closed(&self, closed: Closed) {
         self.0.closed(closed)
@@ -124,7 +124,7 @@ fn a_wrapped_pair_hears_each_report_once_at_depth() {
         call.within(Named("mid"), |mid| {
             mid.within(Named("leaf"), |leaf| {
                 (0..3).try_for_each(|k| {
-                    leaf.event(|| k);
+                    leaf.event(Level::Info, || k);
                     leaf.check()
                 })
             })
@@ -197,7 +197,7 @@ fn runtime_lists_ask_each_rule_once_and_tell_each_listener_once() {
 struct Log(Mutex<Vec<String>>);
 
 impl Listen<Named> for Log {
-    fn event(&self, event: &u64) {
+    fn event(&self, _level: Level, event: &u64) {
         let mut log = self.0.lock().unwrap();
         log.push(format!("event {event}"));
         assert!(*event < 3, "listener bug");
@@ -217,7 +217,7 @@ fn a_listener_panic_under_its_lock_is_a_panic_not_an_abort() {
         run(ControlRef::new(&(), &log), CALL, |call| {
             call.within(Named("part"), |part| {
                 for k in 0..5 {
-                    part.event(|| k);
+                    part.event(Level::Info, || k);
                 }
                 Ok::<_, Interruption>(())
             })

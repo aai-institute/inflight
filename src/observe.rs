@@ -7,6 +7,21 @@ use std::time::{Duration, Instant};
 use crate::controls::{ControlRef, Interrupt};
 use crate::{Halt, Interrupting, Interruption, Outcome};
 
+/// How fine a scope or event is, from the coarsest to the finest; a log's threshold keeps every
+/// line at or above it. A scope's parts are its children at a finer level.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    /// A fact the caller should know but need not act on.
+    Warn,
+    /// The problem at the start, each phase opening and closing with its time, the summary.
+    Info,
+    /// The parts inside a phase.
+    Debug,
+    /// Per iteration.
+    Trace,
+}
+
 /// An algorithm's scopes, and the events that happen inside them.
 pub trait Reports: 'static {
     /// What happens inside a scope.
@@ -14,6 +29,11 @@ pub trait Reports: 'static {
     /// The scope's name, the same for every scope of its kind, such as `"sweep"` for every
     /// `Sweep { block }`.
     fn name(&self) -> &'static str;
+
+    /// How fine the scope is; [`Level::Info`] unless the vocabulary says.
+    fn level(&self) -> Level {
+        Level::Info
+    }
 }
 
 /// A vocabulary that reads another's scopes and events as its own; an event read as `None` is
@@ -23,6 +43,12 @@ pub trait Within<I: Reports>: Reports {
     fn scope(inner: &I) -> Self;
     /// The inner event as one of this vocabulary, if it is kept.
     fn event(inner: &I::Event) -> Option<Self::Event>;
+
+    /// The level an inner event reported at `inner` has in this vocabulary; unchanged unless it
+    /// says.
+    fn event_level(inner: Level) -> Level {
+        inner
+    }
 }
 
 /// Every vocabulary reads itself unchanged.
@@ -82,8 +108,14 @@ pub trait Listen<S: Reports>: Sync {
     /// The scope's latest progress.
     fn progress(&self, _progress: Progress) {}
 
-    /// Something the algorithm reports.
-    fn event(&self, _event: &S::Event) {}
+    /// Whether it hears an event at `level`; asked before the event is built, so an event no
+    /// listener hears costs one branch.
+    fn hears(&self, _level: Level) -> bool {
+        true
+    }
+
+    /// Something the algorithm reports, at `level`.
+    fn event(&self, _level: Level, _event: &S::Event) {}
 
     /// The scope ended; called once, last.
     fn closed(&self, _closed: Closed) {}
@@ -122,6 +154,9 @@ impl<S: Reports> Listen<S> for () {
     fn open(&self, _: &S) -> Opened<'_, S> {
         Opened::Skip
     }
+    fn hears(&self, _: Level) -> bool {
+        false
+    }
 }
 
 macro_rules! forwards {
@@ -133,8 +168,11 @@ macro_rules! forwards {
             fn progress(&self, progress: Progress) {
                 (**self).progress(progress)
             }
-            fn event(&self, event: &S::Event) {
-                (**self).event(event)
+            fn hears(&self, level: Level) -> bool {
+                (**self).hears(level)
+            }
+            fn event(&self, level: Level, event: &S::Event) {
+                (**self).event(level, event)
             }
             fn closed(&self, closed: Closed) {
                 (**self).closed(closed)
@@ -177,9 +215,16 @@ impl<S: Reports, A: Listen<S>, B: Listen<S>> Listen<S> for (A, B) {
         self.0.progress(progress);
         self.1.progress(progress);
     }
-    fn event(&self, event: &S::Event) {
-        self.0.event(event);
-        self.1.event(event);
+    fn hears(&self, level: Level) -> bool {
+        self.0.hears(level) || self.1.hears(level)
+    }
+    fn event(&self, level: Level, event: &S::Event) {
+        if self.0.hears(level) {
+            self.0.event(level, event);
+        }
+        if self.1.hears(level) {
+            self.1.event(level, event);
+        }
     }
     fn closed(&self, closed: Closed) {
         // Each hears its close even if the other panics, so a recording's tree stays whole.
@@ -371,11 +416,40 @@ impl<'s, S: Reports> Scope<'s, S> {
         }
     }
 
-    /// Reports the event `event` builds, building it only if something hears it.
-    pub fn event(&self, event: impl FnOnce() -> S::Event) {
+    /// Reports, at `level`, the event `event` builds, building it only if something hears that
+    /// level: below every listener's threshold, it costs one branch.
+    pub fn event(&self, level: Level, event: impl FnOnce() -> S::Event) {
         if let Some(listener) = self.listener() {
-            listener.event(&event());
+            if listener.hears(level) {
+                listener.event(level, &event());
+            }
         }
+    }
+
+    /// [`event`](Self::event) at [`Level::Warn`].
+    pub fn warn(&self, event: impl FnOnce() -> S::Event) {
+        self.event(Level::Warn, event);
+    }
+
+    /// [`event`](Self::event) at [`Level::Info`].
+    pub fn info(&self, event: impl FnOnce() -> S::Event) {
+        self.event(Level::Info, event);
+    }
+
+    /// [`event`](Self::event) at [`Level::Debug`].
+    pub fn debug(&self, event: impl FnOnce() -> S::Event) {
+        self.event(Level::Debug, event);
+    }
+
+    /// [`event`](Self::event) at [`Level::Trace`].
+    pub fn trace(&self, event: impl FnOnce() -> S::Event) {
+        self.event(Level::Trace, event);
+    }
+
+    /// Whether anything hears an event at `level` here: for facts several events share.
+    pub fn hears(&self, level: Level) -> bool {
+        self.listener()
+            .is_some_and(|listener| listener.hears(level))
     }
 
     /// A safe point, where the call's control may interrupt it.
@@ -520,9 +594,12 @@ impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
     fn progress(&self, progress: Progress) {
         self.0.progress(progress.done, progress.total);
     }
-    fn event(&self, event: &I::Event) {
+    fn hears(&self, level: Level) -> bool {
+        self.0.hears(S::event_level(level))
+    }
+    fn event(&self, level: Level, event: &I::Event) {
         if let Some(event) = S::event(event) {
-            self.0.event(|| event);
+            self.0.event(S::event_level(level), || event);
         }
     }
     fn closed(&self, closed: Closed) {
