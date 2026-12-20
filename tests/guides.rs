@@ -101,24 +101,24 @@ pub fn solve(
     control: Control<'_, SolveScope>,
 ) -> Result<Outcome<f64>, SolveError> {
     try_run(control, SolveScope::Solve, |call| {
-        let total = blocks.len() as u64;
+        let sweeps = call.count(blocks.len(), "blocks");
         let mut worst = 0.0_f64;
         for (block, x) in blocks.iter_mut().enumerate() {
             if x.is_empty() {
                 return Err(SolveError::Singular { block });
             }
-            let residual = call.within(SolveScope::Sweep { block }, |sweep| {
+            let residual = sweeps.within(SolveScope::Sweep { block }, |sweep| {
+                let steps = sweep.count(10, "steps");
                 let mut residual = 1.0;
-                for step in 0..10 {
+                for _ in 0..10 {
                     residual /= 2.0;
-                    sweep.progress(step + 1, Some(10));
+                    steps.advance(1);
                     sweep.info(|| SolveEvent::Step { residual });
                     sweep.check()?;
                 }
                 Ok::<_, SolveError>(residual)
             })?;
             call.nest(|control| smooth(x, control).into_result())?;
-            call.advance(1, Some(total));
             worst = worst.max(residual);
         }
         Ok(worst)

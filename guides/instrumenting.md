@@ -110,23 +110,23 @@ A `Control` holds what may interrupt the call and what listens to it. Callers pa
 
 ```rust
 inflight::try_run(control, SolveScope::Solve, |call| {
-    let total = blocks.len() as u64;
+    let sweeps = call.count(blocks.len(), "blocks");        // the call's count, its total stated now
     let mut worst = 0.0_f64;
     for (block, x) in blocks.iter_mut().enumerate() {
         if x.is_empty() {
             return Err(SolveError::Singular { block });     // your own error, as usual
         }
-        let residual = call.within(SolveScope::Sweep { block }, |sweep| {
+        let residual = sweeps.within(SolveScope::Sweep { block }, |sweep| {
+            let steps = sweep.count(10, "steps");
             let mut residual = 1.0;
-            for step in 0..10 {
+            for _ in 0..10 {
                 residual /= 2.0;
-                sweep.progress(step + 1, Some(10));
+                steps.advance(1);
                 sweep.trace(|| SolveEvent::Step { residual });
                 sweep.check()?;                             // a safe point: the call may be interrupted here
             }
             Ok::<_, SolveError>(residual)
-        })?;
-        call.advance(1, Some(total));
+        })?;                                                // one block counted
         worst = worst.max(residual);
     }
     Ok(worst)
@@ -140,14 +140,15 @@ Inside a scope you have these calls:
 | Call | Meaning |
 |---|---|
 | `scope.within(child, \|child\| ..)` | Run a part with its own start and end. |
-| `scope.progress(done, total)` | Set how far this scope got. `total` is `Option<u64>`. |
-| `scope.advance(by, total)` | Add `by` to this scope's progress; reports from several threads stay in order. |
+| `scope.count(total, "unit")` | This scope's count of a known total, stated as none done. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
+| `scope.progress(done, total)`, `scope.advance(by, total)` | Set or add to a count whose total is unknown or grows; `total` is `Option<u64>`. |
+| `scope.converge(tol)` | An iterative scope's convergence. The `Target` it returns takes each error estimate, `estimate(e)`. It does not add up across scopes, and may go back. |
 | `scope.info(\|\| event)`, `warn`, `debug`, `trace` | Report an event at that level. The closure runs only if someone hears the level. `scope.event(level, \|\| event)` takes a level decided at run time. |
 | `scope.hears(level)` | Whether anyone hears `level`, for work done only to report (a summary over a chunk). |
 | `scope.check()?` | A safe point. Returns `Err(Interruption)` if the call's control interrupts it; tokens answer with `ControlFlow`, and inflight turns a `Break` into this `Err` so that it sits next to your own `?`. |
 | `scope.nest(\|control\| inner(control))` | Run an instrumented inner algorithm inside this scope (step 6). |
 
-A scope has one progress count: `progress` sets it and `advance` adds to it, so a resumed scope can set where it starts and then advance.
+A scope has one progress count: `count` opens it at none done, `progress` sets it and `advance` adds to it, so a resumed scope can set where it starts and then advance.
 
 How a scope ends follows from what its closure returns; you never close one by hand:
 
@@ -223,7 +224,7 @@ In return, inflight guarantees:
 
 Where to put them:
 
-- Scopes are `Sync`: blocks run in parallel each call `call.within(..)` from their own thread, and `call.advance(1, Some(blocks))` counts finished blocks in order.
+- Scopes and their counts are `Sync`: blocks run in parallel each call `blocks.within(..)` from their own thread, which counts finished blocks in order.
 - **Keep scopes out of hot loops.** Passing a scope into a per-pivot loop cost approx-chol 2–3% of its instructions, even with no listener. Run the hot loop in chunks, and report and check between chunks:
 
   ```rust
@@ -231,7 +232,7 @@ Where to put them:
       let n = CHUNK.min(total - done);
       pivot(n);                                  // no scope in here
       done += n;
-      elimination.progress(done, Some(total));
+      pivots.advance(n);                         // `pivots` is `elimination.count(total, "pivots")`
       elimination.debug(|| FactorizationEvent::Fill { entries: stored() });
       elimination.check()?;
   }
@@ -239,5 +240,5 @@ Where to put them:
 
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap, at its level. Callers who want less set a coarser threshold; nobody can get more than you report.
-- Many short tasks: one scope for the scheduler with `advance(1, ..)` and a lazy `event`, rather than a scope per task.
+- Many short tasks: one scope for the scheduler, its count advanced a chunk at a time, and a lazy event, rather than a scope per task.
 - **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind a microsecond of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.

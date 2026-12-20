@@ -1,10 +1,10 @@
-//! A scope's events by level.
+//! A scope's count and convergence handles, and its events by level.
 
 use std::sync::Mutex;
 
-use inflight::{run, Control, Level, Listen};
+use inflight::{run, try_run, Control, Convergence, Level, Listen, Outcome, Progress};
 mod common;
-use common::{Named, CALL};
+use common::{AsOne, Failure, Named, CALL};
 
 /// Every report of the scopes it hears, as one line each, in order.
 #[derive(Default)]
@@ -20,12 +20,65 @@ impl Lines {
 }
 
 impl Listen<Named> for Lines {
+    fn counting(&self, unit: &'static str) {
+        self.push(format!("counting {unit}"));
+    }
+    fn progress(&self, Progress { done, total }: Progress) {
+        self.push(format!("{done} of {total:?}"));
+    }
+    fn converge(&self, Convergence { estimate, tol }: Convergence) {
+        self.push(format!("{estimate:e} to {tol:e}"));
+    }
     fn hears(&self, level: Level) -> bool {
         level <= Level::Debug
     }
     fn event(&self, level: Level, event: &u64) {
         self.push(format!("{level:?} {event}"));
     }
+}
+
+#[test]
+fn a_count_states_its_unit_and_total_as_it_opens() {
+    let lines = Lines::default();
+    let outcome = run(Control::listening(&lines), CALL, |call| {
+        let blocks = call.count(3, "blocks");
+        blocks.advance(2);
+        blocks.complete();
+        Ok(())
+    });
+    assert_eq!(outcome, Outcome::Completed(()));
+    assert_eq!(
+        lines.heard(),
+        [
+            "counting blocks",
+            "0 of Some(3)",
+            "2 of Some(3)",
+            "3 of Some(3)"
+        ]
+    );
+}
+
+#[test]
+fn a_part_counts_as_one_unit_once_it_completes() {
+    let heard = AsOne::default();
+    let failed = try_run(Control::listening(&heard), CALL, |call| {
+        let blocks = call.count(2, "blocks");
+        blocks.within(Named("block"), |block| block.check())?;
+        blocks.within(Named("block"), |_| Err::<(), _>(Failure::Bad))
+    });
+    assert_eq!(failed, Err(Failure::Bad));
+    assert_eq!(heard.progress(), [(0, Some(2)), (1, Some(2))]);
+}
+
+#[test]
+fn a_target_reports_each_estimate_against_its_tolerance() {
+    let lines = Lines::default();
+    run(Control::listening(&lines), CALL, |call| {
+        let target = call.converge(1e-8);
+        [1e-2, 1e-5].into_iter().for_each(|e| target.estimate(e));
+        Ok(())
+    });
+    assert_eq!(lines.heard(), ["1e-2 to 1e-8", "1e-5 to 1e-8"]);
 }
 
 #[test]
