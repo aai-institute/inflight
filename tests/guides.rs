@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use inflight::{
     hear, run, try_run, Closed, Collect, Control, Deadline, Flag, Interrupt, Interrupting,
-    Interruption, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
+    Interruption, Level, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
 };
 mod common;
 use common::{Recorded, Recorder};
@@ -80,7 +80,7 @@ pub fn smooth(x: &mut [f64], control: Control<'_, SmoothScope>) -> Outcome<()> {
         for v in x.iter_mut() {
             *v *= 0.5;
         }
-        pass.event(|| SmoothEvent::Swept);
+        pass.event(Level::Info, || SmoothEvent::Swept);
         pass.check()
     })
 }
@@ -112,7 +112,7 @@ pub fn solve(
                 for step in 0..10 {
                     residual /= 2.0;
                     sweep.progress(step + 1, Some(10));
-                    sweep.event(|| SolveEvent::Step { residual });
+                    sweep.info(|| SolveEvent::Step { residual });
                     sweep.check()?;
                 }
                 Ok::<_, SolveError>(residual)
@@ -164,7 +164,7 @@ pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<
             state.x /= 2.0;
             state.k += 1;
             let residual = state.x;
-            call.event(|| SolveEvent::Step { residual });
+            call.info(|| SolveEvent::Step { residual });
             call.check()?;
         }
         Ok(())
@@ -245,7 +245,10 @@ impl Listen<SolveScope> for Patience<'_> {
     fn open(&self, scope: &SolveScope) -> Opened<'_, SolveScope> {
         self.rule.open(scope)
     }
-    fn event(&self, event: &SolveEvent) {
+    fn hears(&self, _level: Level) -> bool {
+        true
+    }
+    fn event(&self, _level: Level, event: &SolveEvent) {
         if let SolveEvent::Step { residual } = *event {
             let mut best = self.best.lock().unwrap();
             *best = match residual < best.0 {

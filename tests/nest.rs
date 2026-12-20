@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::thread;
 
 use inflight::{
-    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interruption, Outcome, Reports, Scope,
-    Within,
+    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interruption, Level, Outcome, Reports,
+    Scope, Within,
 };
 mod common;
 use common::{AsOne, CountsChecks, Failure, Message, Named, Recorder, CALL};
@@ -52,12 +52,12 @@ fn a_nested_call_joins_the_outer_tree_under_its_root() {
     let (recorder, outbox) = Recorder::<OuterScope>::new();
     run(Control::new(&(), &recorder), OUTER, |call| {
         call.within(OuterScope::Rung(1), |rung| {
-            rung.event(|| OuterEvent::Iteration);
+            rung.event(Level::Info, || OuterEvent::Iteration);
             let inner = rung.nest(|control| {
                 Ok::<_, Interruption>(run(control, INNER, |inner| {
                     inner.progress(1, Some(2));
                     inner.within(Named("block"), |block| {
-                        block.event(|| 42);
+                        block.event(Level::Info, || 42);
                         block.progress(1, Some(1));
                         Ok(())
                     })
@@ -118,7 +118,7 @@ fn parallel_scopes_each_nest_their_own_inner_call() {
                     call.within(OuterScope::Rung(k), |rung| {
                         rung.nest(|control| {
                             run(control, INNER, |inner| {
-                                inner.event(|| u64::from(k));
+                                inner.event(Level::Info, || u64::from(k));
                                 inner.check()
                             })
                             .into_result()
@@ -526,7 +526,7 @@ impl Within<Mid> for Top {
 fn leaf(control: Control<'_, Leaf>) -> Outcome<()> {
     run(control, Leaf, |leaf| {
         (0..3).try_for_each(|k| {
-            leaf.event(|| k);
+            leaf.event(Level::Info, || k);
             leaf.check()
         })
     })
@@ -598,7 +598,7 @@ impl Within<Named> for Counted {
 fn count_to_four(control: Control<'_, Named>) -> Outcome<u64> {
     run(control, Named("solve"), |solve| {
         (0..4).try_for_each(|k| {
-            solve.event(|| k);
+            solve.event(Level::Info, || k);
             solve.check()
         })?;
         Ok(4)
@@ -621,7 +621,7 @@ fn a_nest_maps_and_drops_events_of_a_primitive_type() {
 
 fn counted(solve: &Scope<'_, Named>, flag: &Flag) -> Result<u64, Interruption> {
     for k in 0..4 {
-        solve.event(|| k);
+        solve.event(Level::Info, || k);
         if k == 2 {
             flag.raise(Interruption::Requested);
         }
@@ -681,7 +681,7 @@ fn one_recorder_hears_two_vocabularies_with_distinct_ids() {
         .completed()
         .expect("never interrupted");
     run(Control::new(&(), &recorder), OUTER, |rung| {
-        rung.event(|| OuterEvent::Iteration);
+        rung.event(Level::Info, || OuterEvent::Iteration);
         rung.check()
     })
     .completed()
@@ -737,7 +737,7 @@ fn a_non_send_vocabulary_forwards_through_an_owned_one() {
     let (recorder, outbox) = Recorder::<Sent>::new();
     run(Control::new(&(), &recorder), Algo, |call| {
         call.within(Algo, |part| {
-            part.event(|| Rc::from("x"));
+            part.event(Level::Info, || Rc::from("x"));
             Ok::<_, Interruption>(())
         })
     });

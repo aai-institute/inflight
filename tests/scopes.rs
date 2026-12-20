@@ -2,7 +2,7 @@
 
 use std::thread;
 
-use inflight::{run, Control, Ended, Interruption, Outcome, Progress, Scope};
+use inflight::{run, Control, Ended, Interruption, Level, Outcome, Progress, Scope};
 mod common;
 use common::{AsOne, Named, Recorder, CALL};
 
@@ -10,7 +10,7 @@ use common::{AsOne, Named, Recorder, CALL};
 fn nothing_is_built_for_an_unheard_scope() {
     let outcome = run(Control::default(), CALL, |call: &Scope<'_, Named>| {
         call.within(Named("block"), |block| {
-            block.event(|| unreachable!("nothing hears this scope"));
+            block.event(Level::Info, || unreachable!("nothing hears this scope"));
             block.check()
         })
     });
@@ -21,12 +21,12 @@ fn nothing_is_built_for_an_unheard_scope() {
 fn a_recorder_keeps_the_tree_in_starting_order() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let outcome = run(Control::new(&(), &recorder), CALL, |call| {
-        call.event(|| 1);
+        call.event(Level::Info, || 1);
         for name in ["first", "second"] {
             call.within(Named(name), |block| {
                 block.within(Named("run"), |run| {
                     run.progress(3, Some(4));
-                    run.event(|| 12);
+                    run.event(Level::Info, || 12);
                     Ok(())
                 })
             })?;
@@ -79,7 +79,7 @@ fn parallel_scopes_each_keep_their_own_record() {
             for (k, name) in names.into_iter().enumerate() {
                 threads.spawn(move || {
                     call.within(Named(name), |block| {
-                        block.event(|| k as u64);
+                        block.event(Level::Info, || k as u64);
                         block.progress(k as u64, None);
                         Ok::<_, Interruption>(())
                     })
