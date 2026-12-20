@@ -40,7 +40,7 @@ impl inflight::Reports for SolveScope {
 ```
 
 - Events are owned values. Building one costs nothing when no listener hears it (step 4).
-- `level` says how fine a scope is, by granularity: `Info` for the call and its phases, `Debug` for the parts inside a phase, `Trace` per iteration. It is `Info` unless you say. An event's level is given where it is reported: `Warn` for a fact the caller should know (a clamp, a direction left unidentified), `Info` for what the call read and made, finer for what a part saw.
+- `level` says how fine a scope is, by granularity: `Info` for the call and its phases, `Debug` for the parts inside a phase, `Trace` per iteration. A scope's parts are its children at a finer level; they add up to its count where it reports none. It is `Info` unless you say. An event's level is given where it is reported: `Warn` for a fact the caller should know (a clamp, a direction left unidentified), `Info` for what the call read and made, finer for what a part saw.
 - `name` is the same for every scope of a kind: `Sweep { block }` is `"sweep"` for every block. Listeners such as `Timings` sum under it.
 - Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. A listener written for one then cannot be passed to the other.
 - An entry point that reports nothing and only checks still names its call, with a unit struct whose `Event` is `std::convert::Infallible`:

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `Control<'_, S>`, the borrowed control a call takes, is `ControlRef<'_, S>`; `Control` is now the caller's builder. `try_run`, `run_fallible` and `run` take `impl Into<ControlRef<'_, S>>`, so `&control` passes; an entry point does the same (#91).
 - **Breaking:** `Scope::event` takes the event's level, `scope.event(Level::Debug, || ..)`, and `Listen::event` hears it, `fn event(&self, level: Level, event: &S::Event)` (#91).
+- `Tally::new()` counts by one rule: the call's own progress once it reports one, else its parts' counts summed, a part being a scope at a finer level than the one it sits in. A call that counted nothing itself was counted as nothing (#91).
 
 ## [0.7.3] - 2026-12-17
 
