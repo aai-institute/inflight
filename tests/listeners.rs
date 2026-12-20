@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use inflight::{
-    hear, run, Closed, Collect, Control, Ended, Flag, Interrupt, Interruption, Listen, Opened,
+    hear, run, Closed, Collect, ControlRef, Ended, Flag, Interrupt, Interruption, Listen, Opened,
     Outcome, Progress, Reports, Rule, Timings,
 };
 mod common;
@@ -19,7 +19,7 @@ fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {
     let budget = Rule::new("budget", |_: &u64| {
         heard.fetch_add(1, Ordering::Relaxed) + 1 >= 2
     });
-    let outcome = run(Control::new(&budget, &budget), CALL, |call| {
+    let outcome = run(ControlRef::new(&budget, &budget), CALL, |call| {
         call.within(Named("first"), |first| {
             first.event(|| 0);
             first.check()?;
@@ -43,7 +43,7 @@ fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {
 #[test]
 fn timings_sum_each_kind_of_scope_under_its_name() {
     let timings = Timings::new();
-    run(Control::new(&(), &timings), CALL, |call| {
+    run(ControlRef::new(&(), &timings), CALL, |call| {
         for _ in 0..2 {
             call.within(Named("block"), |block| {
                 block.within(Named("run"), |_| Ok::<_, Interruption>(()))
@@ -61,7 +61,7 @@ fn timings_sum_each_kind_of_scope_under_its_name() {
 #[test]
 fn collect_keeps_the_events_it_picks_from_every_scope() {
     let collect = Collect::new(|event: &u64| (event % 2 == 1).then_some(*event));
-    run(Control::new(&(), &collect), CALL, |call| {
+    run(ControlRef::new(&(), &collect), CALL, |call| {
         call.event(|| 1);
         call.within(Named("block"), |block| {
             block.event(|| 2);
@@ -78,7 +78,7 @@ fn an_optional_listener_hears_only_when_present() {
         let flag = Flag::new();
         let tally = verbose.then(AsOne::default);
         let shown: &dyn Listen<Named> = tally.as_ref().map_or(&(), |t| t);
-        let outcome = run(Control::new(&flag, shown), CALL, |call| {
+        let outcome = run(ControlRef::new(&flag, shown), CALL, |call| {
             call.within(Named("pass"), |pass| {
                 pass.check()?;
                 pass.progress(7, Some(7));
@@ -120,7 +120,7 @@ fn a_wrapped_pair_hears_each_report_once_at_depth() {
     let tally = AsOne::default();
     let (recorder, outbox) = Recorder::<Named>::new();
     let listener = Wrap((&tally, &recorder));
-    let outcome = run(Control::new(&checks, &listener), CALL, |call| {
+    let outcome = run(ControlRef::new(&checks, &listener), CALL, |call| {
         call.within(Named("mid"), |mid| {
             mid.within(Named("leaf"), |leaf| {
                 (0..3).try_for_each(|k| {
@@ -184,7 +184,7 @@ fn runtime_lists_ask_each_rule_once_and_tell_each_listener_once() {
     let (x, y) = (AsOne::default(), AsOne::default());
     let rules = Rules(vec![Box::new(&a), Box::new(&b)]);
     let many = Many(vec![Box::new(&x), Box::new(Wrap(&y))]);
-    run(Control::new(&rules, &many), CALL, |call| {
+    run(ControlRef::new(&rules, &many), CALL, |call| {
         call.within(Named("p"), |p| p.within(Named("q"), |q| q.check()))
     });
     drop((rules, many));
@@ -214,7 +214,7 @@ impl Listen<Named> for Log {
 fn a_listener_panic_under_its_lock_is_a_panic_not_an_abort() {
     let log = Log::default();
     let caught = catch_unwind(AssertUnwindSafe(|| {
-        run(Control::new(&(), &log), CALL, |call| {
+        run(ControlRef::new(&(), &log), CALL, |call| {
             call.within(Named("part"), |part| {
                 for k in 0..5 {
                     part.event(|| k);
@@ -240,7 +240,7 @@ impl Listen<Named> for PanicsAtTwo {
 #[test]
 fn a_progress_panic_keeps_the_count() {
     let counts = PanicsAtTwo(AtomicU64::new(0));
-    run(Control::new(&(), &counts), CALL, |call| {
+    run(ControlRef::new(&(), &counts), CALL, |call| {
         call.advance(1, None);
         let _ = catch_unwind(AssertUnwindSafe(|| call.advance(1, None)));
         call.advance(1, None);
@@ -266,7 +266,7 @@ impl Listen<Named> for PanicsOnClose {
 fn a_closed_panic_closes_each_scope_once() {
     let seen = PanicsOnClose::default();
     let caught = catch_unwind(AssertUnwindSafe(|| {
-        run(Control::new(&(), &seen), CALL, |call| {
+        run(ControlRef::new(&(), &seen), CALL, |call| {
             call.within(Named("part"), |_| Ok::<_, Interruption>(()))
         })
     }));
@@ -279,7 +279,7 @@ fn a_recorder_beside_a_panicking_closed_still_hears_the_close() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let both = (PanicsOnClose::default(), recorder);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        run(Control::new(&(), &both), CALL, |call| {
+        run(ControlRef::new(&(), &both), CALL, |call| {
             call.within(Named("part"), |_| Ok::<_, Interruption>(()))
         })
     }));
@@ -305,7 +305,7 @@ fn a_pair_whose_second_panics_in_open_leaves_no_open_scope_recorded() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let pair = (&recorder, PanicsOnOpen);
     let caught = catch_unwind(AssertUnwindSafe(|| {
-        run(Control::new(&(), &pair), CALL, |call| {
+        run(ControlRef::new(&(), &pair), CALL, |call| {
             call.within(Named("block"), |_| Ok::<_, Interruption>(()))
         })
     }));

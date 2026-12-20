@@ -2,8 +2,8 @@ use std::ops::ControlFlow;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::observe::{Listen, Reports};
-use crate::Interruption;
+use crate::observe::{try_run, Listen, Reports, Scope};
+use crate::{Interrupting, Interruption, Outcome};
 
 /// Decides, at a call's safe points, whether to interrupt it; it never hears what the call
 /// reports.
@@ -100,14 +100,96 @@ impl Interrupt for Deadline {
     }
 }
 
-/// What a caller hands an instrumented call: the tokens that may interrupt it and the listeners
-/// that hear it, which can never interrupt it. The default does neither.
-pub struct Control<'c, S: Reports> {
+/// What a caller builds and lends an instrumented call: the tokens that may interrupt it and the
+/// listeners that hear it, which can never interrupt it. [`Control::new`] has neither; each
+/// [`interruptible_by`](Self::interruptible_by) and [`observed_by`](Self::observed_by) adds one,
+/// owned or borrowed. A call takes it as `&control`, which reads as a [`ControlRef`].
+///
+/// ```
+/// use inflight::{Control, Flag, Timings};
+///
+/// let (cancel, timings) = (Flag::new(), Timings::new());
+/// let control = Control::new().interruptible_by(&cancel).observed_by(&timings);
+/// # #[derive(Clone, Copy)] struct Step;
+/// # impl inflight::Reports for Step { type Event = (); fn name(&self) -> &'static str { "step" } }
+/// let outcome = control.run(Step, |scope| scope.check());
+/// assert!(outcome.is_ok());
+/// ```
+#[derive(Clone, Copy, Default)]
+pub struct Control<I = (), L = ()> {
+    interrupt: I,
+    listen: L,
+}
+
+impl Control {
+    /// Neither interrupted nor heard.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            interrupt: (),
+            listen: (),
+        }
+    }
+}
+
+impl<I, L> Control<I, L> {
+    /// Heard by `listener` too, after the ones it has.
+    #[must_use]
+    pub fn observed_by<A>(self, listener: A) -> Control<I, (L, A)> {
+        Control {
+            interrupt: self.interrupt,
+            listen: (self.listen, listener),
+        }
+    }
+
+    /// Interrupted by `token` too, asked after the ones it has.
+    #[must_use]
+    pub fn interruptible_by<A: Interrupt>(self, token: A) -> Control<(I, A), L> {
+        Control {
+            interrupt: (self.interrupt, token),
+            listen: self.listen,
+        }
+    }
+}
+
+impl<I: Interrupt, L> Control<I, L> {
+    /// Runs `body` as one call named `root` under this control, as [`try_run`] does.
+    ///
+    /// # Errors
+    /// The body's error, if it carries no interruption.
+    pub fn run<S: Reports, R, E: Interrupting>(
+        &self,
+        root: S,
+        body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
+    ) -> Result<Outcome<R>, E>
+    where
+        L: Listen<S>,
+    {
+        try_run(self, root, body)
+    }
+}
+
+impl<I, L> std::fmt::Debug for Control<I, L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Control").finish_non_exhaustive()
+    }
+}
+
+impl<'c, S: Reports, I: Interrupt, L: Listen<S>> From<&'c Control<I, L>> for ControlRef<'c, S> {
+    fn from(control: &'c Control<I, L>) -> Self {
+        Self::new(&control.interrupt, &control.listen)
+    }
+}
+
+/// A [`Control`] as an instrumented call holds it: borrowed, and of one vocabulary. An entry
+/// point takes `impl Into<ControlRef<'c, S>>`, so a caller passes `&control`; the default is
+/// neither interrupted nor heard.
+pub struct ControlRef<'c, S: Reports> {
     interrupt: &'c (dyn Interrupt + 'c),
     listen: &'c (dyn Listen<S> + 'c),
 }
 
-impl<'c, S: Reports> Control<'c, S> {
+impl<'c, S: Reports> ControlRef<'c, S> {
     /// Interrupted by `interrupt`, heard by `listen`; pass `&()` for either to have none.
     #[must_use]
     pub const fn new(
@@ -134,24 +216,61 @@ impl<'c, S: Reports> Control<'c, S> {
     pub const fn listen(&self) -> &'c (dyn Listen<S> + 'c) {
         self.listen
     }
+
+    /// A control heard by `listener` too: for a call that adds a listener of its own to the
+    /// control it was handed.
+    #[must_use]
+    pub fn observed_by<A: Listen<S>>(
+        self,
+        listener: A,
+    ) -> Control<&'c (dyn Interrupt + 'c), (&'c (dyn Listen<S> + 'c), A)> {
+        Control {
+            interrupt: self.interrupt,
+            listen: (self.listen, listener),
+        }
+    }
+
+    /// A control interrupted by `token` too: for a call that adds a token of its own.
+    #[must_use]
+    pub fn interruptible_by<A: Interrupt>(
+        self,
+        token: A,
+    ) -> Control<(&'c (dyn Interrupt + 'c), A), &'c (dyn Listen<S> + 'c)> {
+        Control {
+            interrupt: (self.interrupt, token),
+            listen: self.listen,
+        }
+    }
+
+    /// Runs `body` as one call named `root` under this control, as [`try_run`] does.
+    ///
+    /// # Errors
+    /// The body's error, if it carries no interruption.
+    pub fn run<R, E: Interrupting>(
+        self,
+        root: S,
+        body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
+    ) -> Result<Outcome<R>, E> {
+        try_run(self, root, body)
+    }
 }
 
-impl<S: Reports> Default for Control<'_, S> {
+impl<S: Reports> Default for ControlRef<'_, S> {
     fn default() -> Self {
         Self::new(&(), &())
     }
 }
 
-impl<S: Reports> Clone for Control<'_, S> {
+impl<S: Reports> Clone for ControlRef<'_, S> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S: Reports> Copy for Control<'_, S> {}
+impl<S: Reports> Copy for ControlRef<'_, S> {}
 
-impl<S: Reports> std::fmt::Debug for Control<'_, S> {
+impl<S: Reports> std::fmt::Debug for ControlRef<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Control").finish_non_exhaustive()
+        f.debug_struct("ControlRef").finish_non_exhaustive()
     }
 }

@@ -75,7 +75,7 @@ impl<T, F> std::fmt::Debug for Collect<T, F> {
 
 /// A caller's rule on what a call reports: it listens, and once `decide` says yes to an event,
 /// interrupts the call at its next safe point with [`Interruption::Rule`] by its name. Pass it as
-/// both halves of the [`Control`](crate::Control): `Control::new(&rule, &rule)`.
+/// both halves of the [`ControlRef`](crate::ControlRef): `ControlRef::new(&rule, &rule)`.
 pub struct Rule<F> {
     name: &'static str,
     decide: F,

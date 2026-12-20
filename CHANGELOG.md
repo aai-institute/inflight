@@ -9,8 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Control`, what a caller builds and lends a call: `Control::new().interruptible_by(&flag).observed_by(&log)`, any number of each, owned or borrowed, and `control.run(root, body)`. `ControlRef::observed_by` and `interruptible_by` add to a control a call was handed (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
+
+### Changed
+
+- **Breaking:** `Control<'_, S>`, the borrowed control a call takes, is `ControlRef<'_, S>`; `Control` is now the caller's builder. `try_run`, `run_fallible` and `run` take `impl Into<ControlRef<'_, S>>`, so `&control` passes; an entry point does the same (#91).
 
 ## [0.7.3] - 2026-12-17
 

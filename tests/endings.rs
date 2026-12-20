@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread;
 
 use inflight::{
-    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interrupting, Interruption, Outcome,
+    run, run_fallible, try_run, ControlRef, Ended, Flag, Halt, Interrupting, Interruption, Outcome,
     Scope,
 };
 mod common;
@@ -15,7 +15,7 @@ use common::{Failure, Named, Recorder, CALL};
 fn a_scope_ends_as_its_body_returns() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let flag = Flag::new();
-    let outcome = try_run(Control::new(&flag, &recorder), CALL, |call| {
+    let outcome = try_run(ControlRef::new(&flag, &recorder), CALL, |call| {
         assert_eq!(
             call.within(Named("failed"), |_| Err::<(), _>(Failure::Bad)),
             Err(Failure::Bad)
@@ -58,7 +58,7 @@ fn a_scope_ends_as_its_body_returns() {
 
 #[test]
 fn an_error_without_an_interruption_is_returned() {
-    let outcome = try_run(Control::default(), CALL, |_: &Scope<'_, Named>| {
+    let outcome = try_run(ControlRef::default(), CALL, |_: &Scope<'_, Named>| {
         Err::<(), _>(Failure::Bad)
     });
     assert_eq!(outcome, Err(Failure::Bad));
@@ -68,7 +68,7 @@ fn an_error_without_an_interruption_is_returned() {
 fn a_parallel_blocks_own_error_survives_a_sibling_interruption() {
     let flag = Flag::new();
     let (recorder, outbox) = Recorder::<Named>::new();
-    let result = try_run(Control::new(&flag, &recorder), CALL, |call| {
+    let result = try_run(ControlRef::new(&flag, &recorder), CALL, |call| {
         thread::scope(|threads| {
             let a = threads.spawn(|| {
                 call.within(Named("a"), |a| {
@@ -137,7 +137,7 @@ fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
     let flag = Flag::new();
     flag.raise(Interruption::Requested);
     let result = try_run(
-        Control::new(&flag, &()),
+        ControlRef::new(&flag, &()),
         CALL,
         |call| -> Result<(), Wrapped> { call.within(Named("part"), |part| Ok(inner_part(part)?)) },
     );
@@ -180,7 +180,7 @@ impl Interrupting for AtIteration {
 fn an_interruption_with_context_ends_the_call_interrupted() {
     let flag = Flag::new();
     let result = try_run(
-        Control::new(&flag, &()),
+        ControlRef::new(&flag, &()),
         CALL,
         |call| -> Result<(), AtIteration> {
             (1..5).try_for_each(|iteration| {
@@ -231,17 +231,17 @@ fn eliminate(call: &Scope<'_, Named>, n: usize) -> Result<usize, Halt<Singular>>
 #[test]
 fn only_the_algorithms_own_error_comes_out() {
     assert_eq!(
-        run_fallible(Control::default(), CALL, |call| eliminate(call, 3)),
+        run_fallible(ControlRef::default(), CALL, |call| eliminate(call, 3)),
         Ok(Outcome::Completed(3))
     );
     assert_eq!(
-        run_fallible(Control::default(), CALL, |call| eliminate(call, 5)),
+        run_fallible(ControlRef::default(), CALL, |call| eliminate(call, 5)),
         Err(Singular::At(3))
     );
     let flag = Flag::new();
     flag.raise(Interruption::Requested);
     assert_eq!(
-        run_fallible(Control::new(&flag, &()), CALL, |call| eliminate(call, 5)),
+        run_fallible(ControlRef::new(&flag, &()), CALL, |call| eliminate(call, 5)),
         Ok(Outcome::Interrupted {
             reason: Interruption::Requested,
             residue: ()
@@ -253,7 +253,7 @@ fn only_the_algorithms_own_error_comes_out() {
 fn the_own_error_wins_over_an_interruption_already_latched() {
     let flag = Flag::new();
     let result = run_fallible(
-        Control::new(&flag, &()),
+        ControlRef::new(&flag, &()),
         CALL,
         |call: &Scope<'_, Named>| -> Result<(), _> {
             flag.raise(Interruption::Requested);
@@ -265,7 +265,7 @@ fn the_own_error_wins_over_an_interruption_already_latched() {
 }
 
 // A solver whose iterate lives outside the call hands it back on an interruption.
-fn halve(x: &mut f64, flag: &Flag, control: Control<'_, Named>) -> Outcome<f64, f64> {
+fn halve(x: &mut f64, flag: &Flag, control: ControlRef<'_, Named>) -> Outcome<f64, f64> {
     let mut halved = *x;
     let outcome = run(control, CALL, |call| {
         for k in 0..4 {
@@ -285,7 +285,7 @@ fn halve(x: &mut f64, flag: &Flag, control: Control<'_, Named>) -> Outcome<f64, 
 fn an_interrupted_call_holding_its_state_resumes_from_its_residue() {
     let (mut x, flag) = (16.0, Flag::new());
     assert_eq!(
-        halve(&mut x, &flag, Control::new(&flag, &())),
+        halve(&mut x, &flag, ControlRef::new(&flag, &())),
         Outcome::Interrupted {
             reason: Interruption::Requested,
             residue: 4.0
@@ -293,7 +293,7 @@ fn an_interrupted_call_holding_its_state_resumes_from_its_residue() {
         "two halvings ran before the check that saw the flag"
     );
     assert_eq!(
-        halve(&mut x, &Flag::new(), Control::default()),
+        halve(&mut x, &Flag::new(), ControlRef::default()),
         Outcome::Completed(0.25)
     );
 }
@@ -336,10 +336,14 @@ fn a_halt_maps_only_the_own_error() {
 fn a_swallowed_interruption_is_caught_in_debug_builds() {
     let flag = Flag::new();
     flag.raise(Interruption::Requested);
-    let _ = try_run(Control::new(&flag, &()), CALL, |call: &Scope<'_, Named>| {
-        let _ = call.check();
-        Ok::<_, Failure>("half-built")
-    });
+    let _ = try_run(
+        ControlRef::new(&flag, &()),
+        CALL,
+        |call: &Scope<'_, Named>| {
+            let _ = call.check();
+            Ok::<_, Failure>("half-built")
+        },
+    );
 }
 
 // Its `From<Interruption>` and `interruption()` disagree: the call's interruption would surface,
@@ -366,7 +370,7 @@ impl Interrupting for Lossy {
 fn an_error_that_loses_the_interruption_is_caught_in_debug_builds() {
     let flag = Flag::default();
     flag.raise(Interruption::Requested);
-    let result: Result<Outcome<()>, Lossy> = try_run(Control::new(&flag, &()), CALL, |call| {
+    let result: Result<Outcome<()>, Lossy> = try_run(ControlRef::new(&flag, &()), CALL, |call| {
         call.within(Named("part"), |part| {
             part.check()?;
             Ok(())

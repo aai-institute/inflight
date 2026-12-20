@@ -1,6 +1,6 @@
 # Instrumenting an algorithm
 
-You write four things: what your algorithm reports, how its errors carry an interruption, a `Control` parameter on each entry point, and a call to inflight around each entry point's body. Your algorithm never learns what any listener does with a report.
+You write four things: what your algorithm reports, how its errors carry an interruption, a control parameter on each entry point, and a call to inflight around each entry point's body. Your algorithm never learns what any listener does with a report.
 
 ## 1. Name what you report
 
@@ -80,14 +80,14 @@ An error that wraps another one forwards `interruption()` to it, so an interrupt
 
 An interruption is imposed from outside. Your algorithm's own ending, such as a tolerance met or an iteration budget spent, stays in your own vocabulary.
 
-## 3. Take a `Control`
+## 3. Take a control
 
 ```rust
-pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>)
+pub fn solve<'c>(blocks: &mut [Vec<f64>], control: impl Into<ControlRef<'c, SolveScope>>)
     -> Result<Outcome<f64>, SolveError>
 ```
 
-A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point, with no second form that takes none.
+A `ControlRef` holds what may interrupt the call and what listens to it, borrowed from the caller. Callers build a `Control` and pass `&control`: `Control::new()` for neither, `Control::new().interruptible_by(&flag)` for a Ctrl-C flag, or `.interruptible_by(deadline).observed_by(&bar).observed_by(&log)` for two of each. Take one control per entry point. A plain entry point beside it that takes none passes `ControlRef::default()`, with which the call opens nothing.
 
 ## 4. Run the body inside inflight
 
@@ -147,7 +147,10 @@ An infallible body uses `inflight::run`, whose closure returns `Result<R, Interr
 A resumable algorithm keeps its state outside the closure and attaches it afterwards. `holding` makes it the result when the call completes and the residue when it is interrupted:
 
 ```rust
-pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<Iterate, Iterate> {
+pub fn iterate<'c>(
+    mut state: Iterate,
+    control: impl Into<ControlRef<'c, SolveScope>>,
+) -> Outcome<Iterate, Iterate> {
     inflight::run(control, SolveScope::Solve, |call| {
         while state.k < 100 {
             state.x /= 2.0;
@@ -166,7 +169,7 @@ The caller resumes by passing the residue back in: `iterate(residue, control)`.
 
 ## 6. Call another instrumented algorithm
 
-An inner algorithm takes a `Control` of *its* vocabulary. Say once how its scopes and events read in yours, then hand it the control `nest` makes:
+An inner algorithm takes a control of *its* vocabulary. Say once how its scopes and events read in yours, then hand it the control `nest` makes:
 
 ```rust
 impl inflight::Within<SmoothScope> for SolveScope {
@@ -183,7 +186,7 @@ call.nest(|control| smooth(x, control).into_result())?;
 
 - The inner call's root, read through `Within`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
 - Each inner call through the control opens a scope of its own: two calls in one `nest` are two sibling scopes.
-- An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its `Outcome::Interrupted` and go on, or carry it out with `?`, and your call ends interrupted with that reason.
+- An inner call may add a token of its own, `control.interruptible_by(&own)`. When only that token interrupts it, your body decides: handle its `Outcome::Interrupted` and go on, or carry it out with `?`, and your call ends interrupted with that reason.
 - The `Within` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary already reads itself unchanged.
 - `scope.within_as(inner_root, |inner| ..)` does the same for a part of your own code written in another vocabulary.
 

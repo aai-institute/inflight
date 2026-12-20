@@ -1,10 +1,17 @@
 # Interrupting and listening
 
-A caller hands an instrumented call one `Control`: the tokens that may interrupt it, and the listeners that hear what it reports.
+A caller builds one `Control` and lends it to an instrumented call: the tokens that may interrupt it, and the listeners that hear what it reports, each owned or borrowed.
 
 ```rust
-solve(&mut blocks, Control::new(&(&cancel, deadline), &(&bar, &log)))
+let control = Control::new()
+    .interruptible_by(&cancel)
+    .interruptible_by(deadline)
+    .observed_by(&bar)
+    .observed_by(&log);
+solve(&mut blocks, &control)
 ```
+
+The call takes it as a `ControlRef`, the same two halves borrowed: `ControlRef::new(&tokens, &listeners)` is that form made by hand, pairs `(a, b)` combining either half.
 
 The two halves are separate on purpose:
 
@@ -52,14 +59,14 @@ Ready-made:
 
 ```rust
 let timings = Timings::new();
-solve(&mut blocks, Control::new(&(), &timings))?;
+solve(&mut blocks, &Control::new().observed_by(&timings))?;
 let sweeping = timings.totals().get("sweep").copied().unwrap_or_default();
 
 let residuals = Collect::new(|event: &SolveEvent| match event {
     SolveEvent::Step { residual } => Some(*residual),
     SolveEvent::Smoothing(_) => None,
 });
-solve(&mut blocks, Control::new(&(), &residuals))?;
+solve(&mut blocks, &Control::new().observed_by(&residuals))?;
 let residuals = residuals.into_inner();
 ```
 
@@ -74,7 +81,7 @@ let seen = AtomicU64::new(0);
 let cap = Rule::new("fill cap", |event: &SolveEvent| {
     matches!(event, SolveEvent::Step { .. }) && seen.fetch_add(1, Relaxed) >= budget
 });
-match solve(&mut blocks, Control::new(&cap, &cap)) {
+match solve(&mut blocks, &Control::new().interruptible_by(&cap).observed_by(&cap)) {
     Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => ..,
     ..
 }
@@ -119,7 +126,7 @@ impl Listen<SolveScope> for Patience<'_> {
 }
 ```
 
-Pass it as both halves too: `Control::new(&stagnation, &stagnation)`. Publish its reason as an `INTERRUPTION` constant, `Interruption::Rule("stagnation")`.
+Add it as both halves too: `Control::new().interruptible_by(&stagnation).observed_by(&stagnation)`. Publish its reason as an `INTERRUPTION` constant, `Interruption::Rule("stagnation")`.
 
 ## A listener
 
