@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 use crate::count::{Gauge, Gauged, Reading};
 use crate::observe::{lock, Closed, Convergence, Ended, Level, Listen, Opened, Progress, Reports};
 
+#[cfg(feature = "tracing")]
+mod spans;
+#[cfg(feature = "tracing")]
+pub use spans::Spans;
+
 /// What a line of the log is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
@@ -493,6 +498,10 @@ impl<'k> Node<'k> {
         (std::mem::take(&mut children.waiting).into_iter()).for_each(|records| self.write(records));
     }
 }
+
+/// The steps a bar is drawn in: a convergence's share, and how finely a reading moves a span.
+#[cfg(feature = "tracing")]
+pub(crate) const STEPS: u64 = 1000;
 
 // The estimate's way from `first` down to `tol`, on a log scale, in `[0, 1]`.
 pub(crate) fn share(first: f64, estimate: f64, tol: f64) -> f64 {

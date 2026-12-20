@@ -99,7 +99,7 @@ pub fn solve<'c>(blocks: &mut [Vec<f64>], control: impl Into<ControlRef<'c, Solv
     -> Result<Outcome<f64>, SolveError>
 ```
 
-A `ControlRef` holds what may interrupt the call and what listens to it, borrowed from the caller. Callers build a `Control` and pass `&control`: `Control::new()` for neither, `Control::new().interruptible_by(&flag)` for a Ctrl-C flag, or `.interruptible_by(deadline).observed_by(&bar).observed_by(&log)` for two of each. Take one control per entry point. A plain entry point beside it that takes none passes `ControlRef::default()`, with which the call opens nothing.
+A `ControlRef` holds what may interrupt the call and what listens to it, borrowed from the caller. Callers build a `Control` and pass `&control`: `Control::new()` for neither, `Control::new().interruptible_by(&flag)` for a Ctrl-C flag, or `.interruptible_by(deadline).observed_by(&bar).observed_by(&log)` for two of each. Take one control per entry point. A plain entry point beside it that takes none passes `ControlRef::default()`, or, with the `tracing` feature, `ControlRef::listening(&log::Spans::new("mylib"))`, so a Rust caller sees the log through a subscriber without passing a control; with none, the call opens nothing.
 
 ## 4. Run the body inside inflight
 

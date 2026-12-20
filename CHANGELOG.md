@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built; `Scope::hears(level)` asks the call's listeners (#91).
 - `log::Log`: a listener that writes a call as lines a person reads top to bottom, the library's own wording (`Display`) laid out by depth with each scope's time, into a `log::Sink`. A worker thread's scopes are held and written whole. With bars on, each scope at `Info` with a reading gets a bar, labelled by the scope's name, and drawn at its last reading before it goes (#91).
+- Feature `tracing`: `log::Spans`, a listener that reports a call as `tracing` spans and events under a target, at their levels (#91).
 - `log::Bytes` and `log::Seconds`: a byte count and a duration as a log line words them (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
