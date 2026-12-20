@@ -2,7 +2,8 @@
 
 use std::sync::Mutex;
 
-use crate::observe::{lock, Closed, Ended, Listen, Opened, Progress, Reports};
+use crate::count::{Gauge, Gauged, Reading};
+use crate::observe::{lock, Closed, Convergence, Ended, Level, Listen, Opened, Progress, Reports};
 
 /// What a [`Tally`] hands over: `(done, total)`, the total as its counting mode computes it, and
 /// `None` while a call's own progress states none.
@@ -113,7 +114,8 @@ impl Seen {
 }
 
 impl<S: Reports> Tally<S> {
-    /// The call's own progress.
+    /// The call's count: its own progress once it reports one, else its parts' counts summed,
+    /// a part being a scope at a finer [`Level`] than the one it sits in.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -241,15 +243,18 @@ impl<S, F> std::fmt::Debug for Tally<S, F> {
 // it returns. A root is never summed, and every call it hears reports its own progress into the one
 // slot a count reads.
 impl<S: Reports, F: Push> Listen<S> for Tally<S, F> {
-    fn open(&self, _root: &S) -> Opened<'_, S> {
+    fn open(&self, root: &S) -> Opened<'_, S> {
         // A new call: nothing of the last one is handed over, and what it reports is handed over
         // even if the last call ended on the same numbers.
         let mut seen = lock(&self.seen);
         let generation = seen.begin_call();
         match self.counted {
-            None => Opened::With(Box::new(Counted {
+            None => Opened::With(Box::new(Part {
                 owner: self,
                 slot: seen.push(),
+                level: root.level(),
+                gauge: Gauge::default(),
+                parent: None,
             })),
             Some(_) => Opened::With(Box::new(Below {
                 owner: self,
@@ -284,9 +289,9 @@ impl<S: Reports, F: Push> Listen<S> for Counted<'_, S, F> {
     fn progress(&self, progress: Progress) {
         self.owner.set(self.slot, |_| Some(progress));
     }
-    // A summed scope that completes counts as done; the call's own progress stands as reported.
+    // A summed scope that completes counts as done.
     fn closed(&self, closed: Closed) {
-        if closed.ended == Ended::Completed && self.owner.counted.is_some() {
+        if closed.ended == Ended::Completed {
             self.owner.set(self.slot, |seen| {
                 seen.total.map(|total| Progress {
                     done: total,
@@ -294,5 +299,61 @@ impl<S: Reports, F: Push> Listen<S> for Counted<'_, S, F> {
                 })
             });
         }
+    }
+}
+
+// A scope of a call counted by the rule: the root hands its reading over, each scope below feeds it.
+struct Part<'p, S, F> {
+    owner: &'p Tally<S, F>,
+    slot: Slot,
+    level: Level,
+    gauge: Gauge,
+    parent: Option<&'p Part<'p, S, F>>,
+}
+
+impl<S: Reports, F: Push> Gauged for Part<'_, S, F> {
+    fn gauge(&self) -> &Gauge {
+        &self.gauge
+    }
+    fn level(&self) -> Level {
+        self.level
+    }
+    fn parent(&self) -> Option<&Self> {
+        self.parent
+    }
+    fn show(&self, now: Reading) {
+        if let (None, Reading::Count(progress)) = (self.parent, now) {
+            self.owner.set(self.slot, |_| Some(progress));
+        }
+    }
+    // Only parts open, each feeding the root through its parents.
+    fn counts(&self) -> bool {
+        true
+    }
+}
+
+impl<S: Reports, F: Push> Listen<S> for Part<'_, S, F> {
+    // A scope that is not this one's part feeds nothing the tally reads, nor does anything in it.
+    fn open(&self, scope: &S) -> Opened<'_, S> {
+        let level = scope.level();
+        if !self.counts_child(level, false) {
+            return Opened::Skip;
+        }
+        Opened::With(Box::new(Part {
+            owner: self.owner,
+            slot: self.slot,
+            level,
+            gauge: Gauge::default(),
+            parent: Some(self),
+        }))
+    }
+    fn progress(&self, progress: Progress) {
+        Gauged::own(self, progress);
+    }
+    fn converge(&self, convergence: Convergence) {
+        Gauged::converge(self, convergence);
+    }
+    fn closed(&self, closed: Closed) {
+        Gauged::ended(self, closed.ended);
     }
 }

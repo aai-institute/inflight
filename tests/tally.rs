@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use inflight::{run, Control, Interruption, Tally};
+use inflight::{run, Control, Interruption, Reports, Tally};
 mod common;
 use common::{Named, CALL};
 
@@ -294,4 +294,61 @@ fn a_stated_total_never_adds_the_scopes_totals() {
             })
         })
     });
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Fine {
+    Call,
+    Part,
+}
+
+impl Reports for Fine {
+    type Event = ();
+    fn name(&self) -> &'static str {
+        "fine"
+    }
+    fn level(&self) -> inflight::Level {
+        match self {
+            Fine::Call => inflight::Level::Info,
+            Fine::Part => inflight::Level::Debug,
+        }
+    }
+}
+
+#[test]
+fn a_call_that_does_not_count_is_counted_by_its_parts() {
+    let tally = Tally::new();
+    let mut polls = Vec::new();
+    let _ = run(Control::listening(&tally), Fine::Call, |call| {
+        for _ in 0..2 {
+            call.within(Fine::Part, |part| {
+                part.progress(1, Some(3));
+                polls.extend(tally.poll());
+                Ok::<(), Interruption>(())
+            })?;
+        }
+        Ok(())
+    });
+    polls.extend(tally.poll());
+    // A part that completes counts as done.
+    assert_eq!(polls, [(1, Some(3)), (4, Some(6)), (6, Some(6))]);
+}
+
+#[test]
+fn a_part_that_converged_and_ended_does_not_hide_the_next_part_s_count() {
+    let tally = Tally::new();
+    let mut polls = Vec::new();
+    let _ = run(Control::listening(&tally), Fine::Call, |call| {
+        call.within(Fine::Part, |part| {
+            part.converge(1e-8).estimate(1e-3);
+            Ok::<(), Interruption>(())
+        })?;
+        call.within(Fine::Part, |part| {
+            part.progress(3, Some(10));
+            polls.extend(tally.poll());
+            Ok::<(), Interruption>(())
+        })
+    });
+    polls.extend(tally.poll());
+    assert_eq!(polls, [(3, Some(10)), (10, Some(10))]);
 }

@@ -50,7 +50,7 @@ Ready-made:
 | `()` | nothing |
 | `Timings::new()` | the time spent in each kind of scope; `totals()` maps each `Reports::name` to its summed time |
 | `Collect::new(\|event\| ..)` | the events its closure picks, as it maps them; `into_inner()` hands them over in order |
-| `Tally::summing(\|scope\| ..)`, `Tally::new()` | one count over the call: the summed progress of the scopes it picks, or the call's own; `.with_total(total)` states the total; `.on_progress(\|done, total\| ..)` hands each count that moved to a closure on the reporting thread, else `poll()` reads it |
+| `Tally::summing(\|scope\| ..)`, `Tally::new()` | one count over the call: the summed progress of the scopes it picks, or the call's by one rule (its own progress, else its parts' summed); `.with_total(total)` states the total; `.on_progress(\|done, total\| ..)` hands each count that moved to a closure on the reporting thread, else `poll()` reads it |
 
 ```rust
 let timings = Timings::new();

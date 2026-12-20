@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 mod controls;
+mod count;
 mod listeners;
 mod observe;
 #[cfg(feature = "pack")]
