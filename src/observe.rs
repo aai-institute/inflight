@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::controls::{Control, Interrupt};
+use crate::controls::{ControlRef, Interrupt};
 use crate::{Halt, Interrupting, Interruption, Outcome};
 
 /// An algorithm's scopes, and the events that happen inside them.
@@ -163,13 +163,14 @@ impl<S: Reports, A: Listen<S>, B: Listen<S>> Listen<S> for (A, B) {
                 panic::resume_unwind(panic)
             }
         };
-        match (a, b) {
-            (Opened::Same, Opened::Same) => Opened::Same,
-            (Opened::Skip, Opened::Skip) => Opened::Skip,
-            (a, b) => Opened::With(Box::new((
-                a.heard_by(&self.0).unwrap_or_else(|| Box::new(())),
-                b.heard_by(&self.1).unwrap_or_else(|| Box::new(())),
-            ))),
+        if matches!((&a, &b), (Opened::Same, Opened::Same)) {
+            return Opened::Same;
+        }
+        match (a.heard_by(&self.0), b.heard_by(&self.1)) {
+            (None, None) => Opened::Skip,
+            // The other skipped the scope: this one hears it, and what is inside, alone.
+            (Some(one), None) | (None, Some(one)) => Opened::With(one),
+            (Some(a), Some(b)) => Opened::With(Box::new((a, b))),
         }
     }
     fn progress(&self, progress: Progress) {
@@ -232,12 +233,12 @@ pub struct Scope<'s, S: Reports> {
 ///
 /// # Errors
 /// The body's error, if it carries no interruption.
-pub fn try_run<S: Reports, R, E: Interrupting>(
-    control: Control<'_, S>,
+pub fn try_run<'c, S: Reports, R, E: Interrupting>(
+    control: impl Into<ControlRef<'c, S>>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
 ) -> Result<Outcome<R>, E> {
-    match call(control, root, body) {
+    match call(control.into(), root, body) {
         (Ok(result), _) => Ok(Outcome::Completed(result)),
         (Err(_), Some(reason)) => Ok(Outcome::Interrupted {
             reason,
@@ -252,12 +253,12 @@ pub fn try_run<S: Reports, R, E: Interrupting>(
 ///
 /// # Errors
 /// The algorithm's own error, [`Halt::Own`].
-pub fn run_fallible<S: Reports, R, E>(
-    control: Control<'_, S>,
+pub fn run_fallible<'c, S: Reports, R, E>(
+    control: impl Into<ControlRef<'c, S>>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, Halt<E>>,
 ) -> Result<Outcome<R>, E> {
-    match call(control, root, body).0 {
+    match call(control.into(), root, body).0 {
         Ok(result) => Ok(Outcome::Completed(result)),
         Err(Halt::Interruption(reason)) => Ok(Outcome::Interrupted {
             reason,
@@ -268,8 +269,8 @@ pub fn run_fallible<S: Reports, R, E>(
 }
 
 /// As [`try_run`], for a body whose only error is an interruption.
-pub fn run<S: Reports, R>(
-    control: Control<'_, S>,
+pub fn run<'c, S: Reports, R>(
+    control: impl Into<ControlRef<'c, S>>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, Interruption>,
 ) -> Outcome<R> {
@@ -281,7 +282,7 @@ pub fn run<S: Reports, R>(
 
 // The body's result, and the interruption its error carries, if any.
 fn call<S: Reports, R, E: Interrupting>(
-    control: Control<'_, S>,
+    control: ControlRef<'_, S>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
 ) -> (Result<R, E>, Option<Interruption>) {
@@ -392,7 +393,7 @@ impl<'s, S: Reports> Scope<'s, S> {
     /// of the inner call has a twin in this tree, its root's twin inside this scope, which hears
     /// its progress and events and ends as that scope ended; its checks are this call's.
     ///
-    /// An inner call that pairs this control's [`interrupt`](Control::interrupt) with a token of
+    /// An inner call that pairs this control's [`interrupt`](ControlRef::interrupt) with a token of
     /// its own may end interrupted while this call goes on: its twins end interrupted, and `body`
     /// decides. Handled, this call continues; carried out with `?`, this call ends interrupted
     /// with that reason.
@@ -401,13 +402,13 @@ impl<'s, S: Reports> Scope<'s, S> {
     /// `body`'s error.
     pub fn nest<I: Reports, R, E>(
         &self,
-        body: impl FnOnce(Control<'_, I>) -> Result<R, E>,
+        body: impl FnOnce(ControlRef<'_, I>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         S: Within<I>,
     {
         let nest = Nest(self);
-        body(Control::new(&nest, &nest))
+        body(ControlRef::new(&nest, &nest))
     }
 
     fn listener(&self) -> Option<&(dyn Listen<S> + 's)> {

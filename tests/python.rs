@@ -1,7 +1,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use inflight::{run, Control, Interruption, Limits, Outcome, ProgressCallback, Reports};
+use inflight::{run, ControlRef, Interruption, Limits, Outcome, ProgressCallback, Reports};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
@@ -48,7 +48,9 @@ fn a_timeout_must_be_a_duration() {
 #[test]
 fn a_spent_timeout_interrupts_the_call() {
     let limits = Limits::new(Some(0.0)).unwrap();
-    let outcome = run(Control::new(&limits, &()), Part::Call, |call| call.check());
+    let outcome = run(ControlRef::new(&limits, &()), Part::Call, |call| {
+        call.check()
+    });
     assert_eq!(
         outcome,
         Outcome::Interrupted {
@@ -64,7 +66,7 @@ fn the_calls_own_progress_reaches_the_callable_once_per_move() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::<Part>::new(Some(callback));
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.within(Part::Other, |other| {
                 other.progress(5, Some(5));
                 Ok::<(), Interruption>(())
@@ -88,7 +90,7 @@ fn summing_adds_the_counted_scopes_at_any_depth() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.progress(7, Some(7));
             call.within(Part::Counted, |counted| {
                 counted.progress(3, Some(10));
@@ -117,7 +119,7 @@ fn a_reused_callback_reports_each_calls_own_progress() {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::<Part>::new(Some(callback));
         for done in [1, 2] {
-            let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+            let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
                 call.progress(done, Some(3));
                 Ok::<(), Interruption>(())
             });
@@ -136,7 +138,7 @@ fn summing_never_counts_the_root() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
-        let _ = run(Control::new(&(), &progress), Part::Counted, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Counted, |call| {
             call.progress(7, Some(7));
             call.within(Part::Counted, |counted| {
                 counted.progress(1, Some(4));
@@ -156,7 +158,7 @@ fn without_a_callable_nothing_is_called() {
     Python::initialize();
     Python::attach(|py| {
         let progress = ProgressCallback::<Part>::new(None);
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.progress(1, None);
             Ok::<(), Interruption>(())
         });
@@ -171,7 +173,7 @@ fn a_stated_total_holds_from_the_first_report_as_stages_start() {
         let (seen, callback) = seen(py);
         let progress =
             ProgressCallback::summing(Some(callback), |part| *part == Part::Counted).with_total(14);
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.within(Part::Counted, |first| {
                 first.progress(3, Some(7));
                 progress.report(py).unwrap();
@@ -197,7 +199,7 @@ fn a_stage_that_ends_where_it_reported_calls_nothing_more() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.within(Part::Counted, |counted| {
                 counted.progress(4, Some(4));
                 progress.report(py).unwrap();
@@ -227,7 +229,7 @@ fn nothing_is_handed_over_before_a_scope_reports() {
         for progress in &listeners {
             progress.report(py).unwrap();
             // A call whose counted scopes, if any, never report.
-            let _ = run(Control::new(&(), progress), Part::Call, |call| {
+            let _ = run(ControlRef::new(&(), progress), Part::Call, |call| {
                 call.within(Part::Other, |_| Ok::<(), Interruption>(()))
             });
             progress.report(py).unwrap();
@@ -251,7 +253,7 @@ fn a_new_call_hands_over_nothing_of_the_last_one() {
         ];
         for progress in &listeners {
             // A call whose progress no report took.
-            let _ = run(Control::new(&(), progress), Part::Call, |call| {
+            let _ = run(ControlRef::new(&(), progress), Part::Call, |call| {
                 call.progress(2, Some(2));
                 call.within(Part::Counted, |counted| {
                     counted.progress(2, Some(2));
@@ -259,7 +261,7 @@ fn a_new_call_hands_over_nothing_of_the_last_one() {
                 })
             });
             // The next call reports nothing.
-            let _ = run(Control::new(&(), progress), Part::Call, |call| {
+            let _ = run(ControlRef::new(&(), progress), Part::Call, |call| {
                 call.within(Part::Other, |_| Ok::<(), Interruption>(()))
             });
             progress.report(py).unwrap();
@@ -286,7 +288,7 @@ fn a_report_that_overlaps_the_next_call_hands_over_only_what_calls_reported() {
             std::thread::scope(|threads| {
                 let calls = threads.spawn(|| {
                     for _ in 0..20_000 {
-                        let _ = run(Control::new(&(), progress), Part::Call, |call| {
+                        let _ = run(ControlRef::new(&(), progress), Part::Call, |call| {
                             call.progress(1, Some(1));
                             call.within(Part::Counted, |counted| {
                                 counted.progress(1, Some(1));
@@ -312,7 +314,7 @@ fn a_first_report_of_nothing_done_is_handed_over() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::<Part>::new(Some(callback));
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.progress(0, None);
             Ok::<(), Interruption>(())
         });
@@ -335,7 +337,7 @@ fn a_reused_callback_hears_each_call_that_ends_on_the_same_numbers() {
         ];
         for progress in &listeners {
             for _ in 0..2 {
-                let _ = run(Control::new(&(), progress), Part::Call, |call| {
+                let _ = run(ControlRef::new(&(), progress), Part::Call, |call| {
                     call.progress(2, Some(2));
                     call.within(Part::Counted, |counted| {
                         counted.progress(2, Some(2));
@@ -359,9 +361,9 @@ fn a_call_opened_inside_another_is_the_one_heard() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.within(Part::Counted, |counted| {
-                let _ = run(Control::new(&(), &progress), Part::Call, |inner| {
+                let _ = run(ControlRef::new(&(), &progress), Part::Call, |inner| {
                     inner.within(Part::Counted, |counted| {
                         counted.progress(1, Some(1));
                         Ok::<(), Interruption>(())
@@ -385,9 +387,9 @@ fn an_older_call_cannot_add_scopes_after_a_new_call_opens() {
     Python::attach(|py| {
         let (seen, callback) = seen(py);
         let progress = ProgressCallback::summing(Some(callback), |part| *part == Part::Counted);
-        let _ = run(Control::new(&(), &progress), Part::Call, |outer| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |outer| {
             outer.within(Part::Counted, |parent| {
-                let _ = run(Control::new(&(), &progress), Part::Call, |_| {
+                let _ = run(ControlRef::new(&(), &progress), Part::Call, |_| {
                     Ok::<(), Interruption>(())
                 });
                 for scope in [outer, parent] {
@@ -413,9 +415,9 @@ fn an_older_call_cannot_report_after_a_silent_call_opens() {
             ProgressCallback::new(Some(callback.clone())),
             ProgressCallback::summing(Some(callback), |part| *part == Part::Counted),
         ] {
-            let _ = run(Control::new(&(), &progress), Part::Call, |outer| {
+            let _ = run(ControlRef::new(&(), &progress), Part::Call, |outer| {
                 outer.within(Part::Counted, |counted| {
-                    let _ = run(Control::new(&(), &progress), Part::Call, |_| {
+                    let _ = run(ControlRef::new(&(), &progress), Part::Call, |_| {
                         Ok::<(), Interruption>(())
                     });
                     // The new call reused the root slot or cleared all summed slots.
@@ -444,7 +446,7 @@ fn a_stated_total_is_handed_over_whatever_the_scopes_state() {
             if let Some(total) = stated {
                 progress = progress.with_total(total);
             }
-            let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+            let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
                 call.within(Part::Counted, |counted| {
                     counted.progress(3, Some(7));
                     progress.report(py).unwrap();
@@ -466,7 +468,7 @@ fn a_stated_total_never_adds_the_scopes_totals() {
         let (seen, callback) = seen(py);
         let progress =
             ProgressCallback::summing(Some(callback), |part| *part == Part::Counted).with_total(14);
-        let _ = run(Control::new(&(), &progress), Part::Call, |call| {
+        let _ = run(ControlRef::new(&(), &progress), Part::Call, |call| {
             call.within(Part::Counted, |first| {
                 first.progress(1, Some(u64::MAX));
                 call.within(Part::Counted, |second| {

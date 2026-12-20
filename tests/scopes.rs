@@ -2,13 +2,13 @@
 
 use std::thread;
 
-use inflight::{run, Control, Ended, Interruption, Outcome, Progress, Scope};
+use inflight::{run, ControlRef, Ended, Interruption, Outcome, Progress, Scope};
 mod common;
 use common::{AsOne, Named, Recorder, CALL};
 
 #[test]
 fn nothing_is_built_for_an_unheard_scope() {
-    let outcome = run(Control::default(), CALL, |call: &Scope<'_, Named>| {
+    let outcome = run(ControlRef::default(), CALL, |call: &Scope<'_, Named>| {
         call.within(Named("block"), |block| {
             block.event(|| unreachable!("nothing hears this scope"));
             block.check()
@@ -20,7 +20,7 @@ fn nothing_is_built_for_an_unheard_scope() {
 #[test]
 fn a_recorder_keeps_the_tree_in_starting_order() {
     let (recorder, outbox) = Recorder::<Named>::new();
-    let outcome = run(Control::new(&(), &recorder), CALL, |call| {
+    let outcome = run(ControlRef::new(&(), &recorder), CALL, |call| {
         call.event(|| 1);
         for name in ["first", "second"] {
             call.within(Named(name), |block| {
@@ -60,7 +60,7 @@ fn a_recorder_keeps_the_tree_in_starting_order() {
 #[test]
 fn advance_continues_from_reported_progress() {
     let tally = AsOne::default();
-    run(Control::new(&(), &tally), CALL, |call| {
+    run(ControlRef::new(&(), &tally), CALL, |call| {
         call.within(Named("part"), |part| {
             part.progress(500, Some(1000));
             part.advance(1, Some(1000));
@@ -74,7 +74,7 @@ fn advance_continues_from_reported_progress() {
 fn parallel_scopes_each_keep_their_own_record() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    run(Control::new(&(), &recorder), CALL, |call| {
+    run(ControlRef::new(&(), &recorder), CALL, |call| {
         thread::scope(|threads| {
             for (k, name) in names.into_iter().enumerate() {
                 threads.spawn(move || {
@@ -104,7 +104,7 @@ fn parallel_advances_end_at_their_total() {
     const BLOCKS: u64 = 8;
     for _ in 0..2000 {
         let (recorder, outbox) = Recorder::<Named>::new();
-        run(Control::new(&(), &recorder), CALL, |call| {
+        run(ControlRef::new(&(), &recorder), CALL, |call| {
             thread::scope(|threads| {
                 for _ in 0..BLOCKS {
                     threads.spawn(|| {

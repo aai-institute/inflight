@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use inflight::{
-    hear, run, try_run, Closed, Collect, Control, Deadline, Flag, Interrupt, Interrupting,
-    Interruption, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
+    hear, run, try_run, Closed, Collect, Control, ControlRef, Deadline, Flag, Interrupt,
+    Interrupting, Interruption, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
 };
 mod common;
 use common::{Recorded, Recorder};
@@ -75,7 +75,7 @@ impl Reports for SmoothScope {
     }
 }
 
-pub fn smooth(x: &mut [f64], control: Control<'_, SmoothScope>) -> Outcome<()> {
+pub fn smooth(x: &mut [f64], control: ControlRef<'_, SmoothScope>) -> Outcome<()> {
     run(control, SmoothScope::Pass, |pass| {
         for v in x.iter_mut() {
             *v *= 0.5;
@@ -96,9 +96,9 @@ impl Within<SmoothScope> for SolveScope {
 
 // ---- instrumenting: the entry point
 
-pub fn solve(
+pub fn solve<'c>(
     blocks: &mut [Vec<f64>],
-    control: Control<'_, SolveScope>,
+    control: impl Into<ControlRef<'c, SolveScope>>,
 ) -> Result<Outcome<f64>, SolveError> {
     try_run(control, SolveScope::Solve, |call| {
         let total = blocks.len() as u64;
@@ -127,7 +127,7 @@ pub fn solve(
 
 // ---- instrumenting: parallel blocks
 
-pub fn solve_parallel(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Outcome<()> {
+pub fn solve_parallel(blocks: &mut [Vec<f64>], control: ControlRef<'_, SolveScope>) -> Outcome<()> {
     let total = blocks.len() as u64;
     run(control, SolveScope::Solve, |call| {
         std::thread::scope(|threads| {
@@ -158,7 +158,10 @@ pub struct Iterate {
     pub k: u64,
 }
 
-pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<Iterate, Iterate> {
+pub fn iterate<'c>(
+    mut state: Iterate,
+    control: impl Into<ControlRef<'c, SolveScope>>,
+) -> Outcome<Iterate, Iterate> {
     run(control, SolveScope::Solve, |call| {
         while state.k < 100 {
             state.x /= 2.0;
@@ -184,7 +187,7 @@ impl Reports for Counting {
     }
 }
 
-pub fn count_to(n: u64, control: Control<'_, Counting>) -> Outcome<u64> {
+pub fn count_to(n: u64, control: ControlRef<'_, Counting>) -> Outcome<u64> {
     run(control, Counting, |call| {
         for i in 0..n {
             call.progress(i, Some(n));
@@ -320,10 +323,10 @@ impl<S: Reports, L: Listen<S>> Listen<S> for Quiet<L> {
 fn solve_under_a_flag_and_a_deadline() {
     let cancel = Flag::new();
     let mut blocks = vec![vec![1.0; 4]; 3];
-    let outcome = solve(
-        &mut blocks,
-        Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &()),
-    );
+    let control = Control::new()
+        .interruptible_by(&cancel)
+        .interruptible_by(Deadline::after(Duration::from_secs(30)));
+    let outcome = solve(&mut blocks, &control);
     assert!(matches!(outcome, Ok(Outcome::Completed(_))));
 }
 
@@ -332,7 +335,10 @@ fn a_rule_interruption_is_named() {
     let seen = AtomicU64::new(0);
     let cap = fill_cap(&seen, 3);
     let mut blocks = vec![vec![1.0; 4]; 3];
-    match solve(&mut blocks, Control::new(&cap, &cap)) {
+    match solve(
+        &mut blocks,
+        &Control::new().interruptible_by(&cap).observed_by(&cap),
+    ) {
         Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => {}
         other => panic!("{other:?}"),
     }
@@ -343,7 +349,7 @@ fn a_rule_interruption_is_named() {
 fn an_own_error_wins() {
     let mut blocks = vec![vec![1.0; 4], vec![]];
     assert_eq!(
-        solve(&mut blocks, Control::default()),
+        solve(&mut blocks, ControlRef::default()),
         Err(SolveError::Singular { block: 1 })
     );
 }
@@ -357,7 +363,7 @@ fn rules_and_listeners_compose() {
     let mut blocks = vec![vec![1.0; 4]; 2];
     let outcome = solve(
         &mut blocks,
-        Control::new(&(&cap, &stagnation), &(&cap, (&stagnation, &closes))),
+        ControlRef::new(&(&cap, &stagnation), &(&cap, (&stagnation, &closes))),
     )
     .unwrap();
     assert!(matches!(outcome, Outcome::Completed(_)));
@@ -368,7 +374,10 @@ fn rules_and_listeners_compose() {
 fn a_rule_per_scope_interrupts_the_call() {
     let stagnation = Stagnation::new(0);
     let mut blocks = vec![vec![1.0; 4]; 2];
-    let outcome = solve(&mut blocks, Control::new(&stagnation, &stagnation));
+    let control = Control::new()
+        .interruptible_by(&stagnation)
+        .observed_by(&stagnation);
+    let outcome = solve(&mut blocks, &control);
     assert_eq!(
         outcome,
         Ok(Outcome::Interrupted {
@@ -383,7 +392,7 @@ fn an_optional_listener() {
     let bar: Option<Closes> = None;
     let shown: &dyn Listen<SolveScope> = bar.as_ref().map_or(&(), |b| b);
     let mut blocks = vec![vec![1.0; 4]; 2];
-    assert!(solve(&mut blocks, Control::new(&Flag::new(), shown)).is_ok());
+    assert!(solve(&mut blocks, ControlRef::new(&Flag::new(), shown)).is_ok());
 }
 
 #[test]
@@ -392,7 +401,7 @@ fn state_per_scope_and_a_wrapper() {
         slow: AtomicU64::new(0),
     };
     let mut blocks = vec![vec![1.0; 4]; 2];
-    assert!(solve(&mut blocks, Control::new(&(), &Quiet(&timer))).is_ok());
+    assert!(solve(&mut blocks, ControlRef::new(&(), &Quiet(&timer))).is_ok());
     assert_eq!(timer.slow.load(Relaxed), 0);
 }
 
@@ -400,7 +409,7 @@ fn state_per_scope_and_a_wrapper() {
 fn timings_sum_each_name() {
     let timings = Timings::new();
     let mut blocks = vec![vec![1.0; 4]; 2];
-    assert!(solve(&mut blocks, Control::new(&(), &timings)).is_ok());
+    assert!(solve(&mut blocks, &Control::new().observed_by(&timings)).is_ok());
     let names: Vec<_> = timings.totals().into_keys().collect();
     assert_eq!(names, ["smoothing pass", "solve", "sweep"]);
 }
@@ -412,7 +421,7 @@ fn collect_keeps_what_it_picks() {
         SolveEvent::Smoothing(_) => None,
     });
     let mut blocks = vec![vec![1.0; 4]; 2];
-    assert!(solve(&mut blocks, Control::new(&(), &residuals)).is_ok());
+    assert!(solve(&mut blocks, &Control::new().observed_by(&residuals)).is_ok());
     assert_eq!(residuals.into_inner().len(), 20);
 }
 
@@ -420,7 +429,7 @@ fn collect_keeps_what_it_picks() {
 fn a_nested_call_joins_the_tree() {
     let (forward, outbox) = Recorder::<SolveScope>::new();
     let mut blocks = vec![vec![1.0; 4]; 1];
-    assert!(solve(&mut blocks, Control::new(&(), &forward)).is_ok());
+    assert!(solve(&mut blocks, ControlRef::new(&(), &forward)).is_ok());
     let record: Recorded<SolveScope> = outbox.record();
     let scopes: Vec<_> = record.children.iter().map(|(scope, _)| scope).collect();
     assert_eq!(
@@ -441,7 +450,7 @@ fn parallel_blocks_report_ordered_progress() {
     let (forward, outbox) = Recorder::<SolveScope>::new();
     let mut blocks = vec![vec![1.0; 4]; 8];
     assert_eq!(
-        solve_parallel(&mut blocks, Control::new(&(), &forward)),
+        solve_parallel(&mut blocks, ControlRef::new(&(), &forward)),
         Outcome::Completed(())
     );
     let record: Recorded<SolveScope> = outbox.record();
@@ -460,13 +469,13 @@ fn an_interrupted_iteration_resumes_from_its_residue() {
     let seen = AtomicU64::new(0);
     let cap = fill_cap(&seen, 9);
     let Outcome::Interrupted { residue, .. } =
-        iterate(Iterate { x: 1.0, k: 0 }, Control::new(&cap, &cap))
+        iterate(Iterate { x: 1.0, k: 0 }, ControlRef::new(&cap, &cap))
     else {
         panic!("the cap interrupts it");
     };
     assert_eq!(residue.k, 10);
     assert!(matches!(
-        iterate(residue, Control::default()),
+        iterate(residue, ControlRef::default()),
         Outcome::Completed(Iterate { k: 100, .. })
     ));
 }
@@ -474,7 +483,7 @@ fn an_interrupted_iteration_resumes_from_its_residue() {
 #[test]
 fn a_check_only_library_takes_any_interruption() {
     assert_eq!(
-        count_to(5, Control::new(&Flag::new(), &())),
+        count_to(5, ControlRef::new(&Flag::new(), &())),
         Outcome::Completed(5)
     );
 }

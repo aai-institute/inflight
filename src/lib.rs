@@ -16,7 +16,7 @@ pub mod parallel;
 mod python;
 mod tally;
 
-pub use controls::{Control, Deadline, Flag, Interrupt};
+pub use controls::{Control, ControlRef, Deadline, Flag, Interrupt};
 pub use listeners::{Collect, Rule, Timings};
 pub use observe::{
     hear, run, run_fallible, try_run, Closed, Ended, Listen, Opened, Progress, Reports, Scope,

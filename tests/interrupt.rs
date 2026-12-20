@@ -3,7 +3,7 @@
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use inflight::{run, Control, Deadline, Flag, Interrupt, Interruption, Outcome, Reports};
+use inflight::{run, ControlRef, Deadline, Flag, Interrupt, Interruption, Outcome, Reports};
 mod common;
 use common::{CountsChecks, Named, Recorder, CALL};
 
@@ -39,7 +39,7 @@ impl Reports for Sum {
     }
 }
 
-fn sum(xs: &[f64], control: Control<'_, Sum>) -> Outcome<f64> {
+fn sum(xs: &[f64], control: ControlRef<'_, Sum>) -> Outcome<f64> {
     run(control, Sum, |call| {
         let mut total = 0.0;
         for (k, x) in xs.iter().enumerate() {
@@ -54,7 +54,7 @@ fn sum(xs: &[f64], control: Control<'_, Sum>) -> Outcome<f64> {
 #[test]
 fn a_check_only_library_takes_any_control() {
     assert_eq!(
-        sum(&[1.0, 2.0], Control::default()),
+        sum(&[1.0, 2.0], ControlRef::default()),
         Outcome::Completed(3.0)
     );
     let flag = Flag::new();
@@ -62,7 +62,7 @@ fn a_check_only_library_takes_any_control() {
     assert_eq!(
         sum(
             &[1.0],
-            Control::new(&(&flag, Deadline::after(Duration::MAX)), &())
+            ControlRef::new(&(&flag, Deadline::after(Duration::MAX)), &())
         ),
         Outcome::Interrupted {
             reason: Interruption::Requested,
@@ -80,7 +80,7 @@ fn a_pair_asks_the_first_first_and_both_hear() {
     second.raise(Interruption::Requested);
     let tokens = (&first, &second);
     let listeners = (&left, &right);
-    let outcome = run(Control::new(&tokens, &listeners), CALL, |call| {
+    let outcome = run(ControlRef::new(&tokens, &listeners), CALL, |call| {
         call.within(Named("block"), |block| {
             block.event(|| 5);
             block.check()
@@ -98,7 +98,7 @@ fn a_pair_asks_the_first_first_and_both_hear() {
     }
 }
 
-fn three_deep_check(control: Control<'_, Named>) {
+fn three_deep_check(control: ControlRef<'_, Named>) {
     run(control, CALL, |call| {
         call.within(Named("block"), |block| {
             block.within(Named("run"), |run| run.check())
@@ -109,7 +109,7 @@ fn three_deep_check(control: Control<'_, Named>) {
 #[test]
 fn a_token_is_asked_once_per_safe_point_however_deep() {
     let checks = CountsChecks::default();
-    three_deep_check(Control::new(&checks, &()));
+    three_deep_check(ControlRef::new(&checks, &()));
     assert_eq!(checks.count(), 1);
 }
 
@@ -117,7 +117,7 @@ fn a_token_is_asked_once_per_safe_point_however_deep() {
 fn beside_a_listener_that_opens_its_own_child_it_is_still_asked_once() {
     let checks = CountsChecks::default();
     let (recorder, outbox) = Recorder::<Named>::new();
-    three_deep_check(Control::new(&checks, &recorder));
+    three_deep_check(ControlRef::new(&checks, &recorder));
     assert_eq!(checks.count(), 1);
     let record = outbox.record();
     assert_eq!(record.children[0].1.children[0].0, Named("run"));
@@ -126,7 +126,7 @@ fn beside_a_listener_that_opens_its_own_child_it_is_still_asked_once() {
 #[test]
 fn checks_reach_the_call_through_unheard_scopes() {
     let flag = Flag::new();
-    let outcome = run(Control::new(&flag, &()), CALL, |call| {
+    let outcome = run(ControlRef::new(&flag, &()), CALL, |call| {
         call.within(Named("block"), |block| {
             block.within(Named("run"), |run| {
                 run.event(|| unreachable!("unheard"));

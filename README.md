@@ -2,7 +2,7 @@
 
 Primitives for numerical libraries: interrupt a running computation at the safe points it chooses and learn why it ended, hear what it reports, and run parallel work whose results do not depend on the thread count.
 
-`inflight` is the shared control and observation layer between long-running numerical libraries and their callers, including callers in Python. A library takes one `Control<'_, SolveScope>`, reports what it does, and checks it at its safe points. The caller decides what goes in it: tokens that may interrupt the call (a Ctrl-C flag, a deadline, a rule of its own) and listeners that hear it (a progress bar, timings, a log), any combination of each.
+`inflight` is the shared control and observation layer between long-running numerical libraries and their callers, including callers in Python. A caller builds one `Control` and lends it to the call; the library takes it as a `ControlRef<'_, SolveScope>`, reports what it does, and checks it at its safe points. The caller decides what goes in it: tokens that may interrupt the call (a Ctrl-C flag, a deadline, a rule of its own) and listeners that hear it (a progress bar, timings, a log), any combination of each.
 
 ## Design
 
@@ -23,7 +23,9 @@ impl inflight::Reports for SolveScope {
     fn name(&self) -> &'static str { .. }                  // "solve", "sweep", ..
 }
 
-pub fn solve(control: Control<'_, SolveScope>) -> Result<Outcome<Solution>, SolveError> {
+pub fn solve<'c>(
+    control: impl Into<ControlRef<'c, SolveScope>>,
+) -> Result<Outcome<Solution>, SolveError> {
     inflight::try_run(control, SolveScope::Solve, |call| {
         call.within(SolveScope::Sweep { block }, |sweep| {
             sweep.progress(done, Some(n));
@@ -46,7 +48,11 @@ use std::time::Duration;
 
 let cancel = Flag::new();                      // raise from another thread: cancel.raise(Interruption::Requested)
 let timings = Timings::new();
-let outcome = solve(Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &timings))?;
+let control = Control::new()
+    .interruptible_by(&cancel)
+    .interruptible_by(Deadline::after(Duration::from_secs(30)))
+    .observed_by(&timings);
+let outcome = solve(&control)?;
 match outcome {
     Outcome::Completed(solution) => ..,
     Outcome::Interrupted { reason: Interruption::Deadline, .. } => ..,
@@ -54,12 +60,12 @@ match outcome {
 }
 ```
 
-Tokens implement `Interrupt`, one method, `check`. Listeners implement only the `Listen` methods they need: `event`, `progress`, `closed`, and `open`, which decides what hears a scope that starts. Pairs combine either. Also included:
+Tokens implement `Interrupt`, one method, `check`. Listeners implement only the `Listen` methods they need: `event`, `progress`, `closed`, and `open`, which decides what hears a scope that starts. A `Control` takes any number of each. Also included:
 
 - `Flag` and `Deadline` interrupt any computation.
 - `Timings` sums the time spent per scope name, and `Collect` keeps the events a closure picks.
-- `Tally` is one progress count over a call, its own or the summed progress of the scopes it picks: a closure hears each count that moved (`on_progress`), or a UI loop polls it (`poll`). `Control::listening(&tally)` passes it with no interrupt.
-- `Rule` is a rule of your own on what the call reports, passed as both token and listener; it interrupts with `Interruption::Rule(name)`, so it can be told apart from a cancel.
+- `Tally` is one progress count over a call, its own or the summed progress of the scopes it picks: a closure hears each count that moved (`on_progress`), or a UI loop polls it (`poll`). `Control::new().observed_by(&tally)` passes it with no interrupt.
+- `Rule` is a rule of your own on what the call reports, added as both token and listener; it interrupts with `Interruption::Rule(name)`, so it can be told apart from a cancel.
 
 See [`guides/observing.md`](guides/observing.md).
 
@@ -68,7 +74,7 @@ See [`guides/observing.md`](guides/observing.md).
 `interruptible` runs the work beside the main thread with the GIL released. The main thread checks for signals every 50 ms. If Python's signal handler raises, the work's `Flag` interrupts it at its next safe point, and the handler's exception is raised.
 
 ```rust
-let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &())))?;
+let outcome = inflight::interruptible(py, |signal| solve(&Control::new().interruptible_by(signal)))?;
 ```
 
 `interruptible_with` also runs a hook on the main thread at every wake and once after the work ends. If the hook raises, the work is interrupted and that exception is raised.
@@ -82,7 +88,7 @@ Two types turn a Python function's keyword arguments into inflight:
 let limits = inflight::Limits::new(timeout)?;
 let progress = inflight::ProgressCallback::new(progress);
 let outcome = inflight::interruptible_with(py, |py| progress.report(py), |signal| {
-    solve(Control::new(&(signal, &limits), &progress))
+    solve(&Control::new().interruptible_by(signal).interruptible_by(&limits).observed_by(&progress))
 })?;
 ```
 

@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use inflight::{run, Control, Interruption, Tally};
+use inflight::{run, ControlRef, Interruption, Tally};
 mod common;
 use common::{Named, CALL};
 
@@ -18,7 +18,7 @@ fn a_closure_hears_the_summed_stages_against_the_stated_total() {
     let tally = Tally::summing(counted)
         .with_total(14)
         .on_progress(|done, total| heard.lock().unwrap().push((done, total)));
-    let _ = run(Control::listening(&tally), CALL, |call| {
+    let _ = run(ControlRef::listening(&tally), CALL, |call| {
         call.within(COUNTED, |first| {
             first.progress(3, Some(7));
             first.progress(3, Some(7));
@@ -42,7 +42,7 @@ fn counts_from_many_threads_arrive_in_order_and_end_at_the_total() {
     let tally = Tally::summing(counted)
         .with_total(4000)
         .on_progress(|done, _| heard.lock().unwrap().push(done));
-    let _ = run(Control::listening(&tally), CALL, |call| {
+    let _ = run(ControlRef::listening(&tally), CALL, |call| {
         call.within(COUNTED, |stage| {
             std::thread::scope(|threads| {
                 for _ in 0..4 {
@@ -61,7 +61,7 @@ fn counts_from_many_threads_arrive_in_order_and_end_at_the_total() {
 fn a_poll_hands_over_only_a_count_that_moved() {
     let tally = Tally::summing(counted).with_total(10);
     let polls = Mutex::new(Vec::new());
-    let _ = run(Control::listening(&tally), CALL, |call| {
+    let _ = run(ControlRef::listening(&tally), CALL, |call| {
         polls.lock().unwrap().push(tally.poll());
         call.within(COUNTED, |stage| {
             stage.progress(4, Some(10));
@@ -81,7 +81,7 @@ fn a_poll_hands_over_only_a_count_that_moved() {
 fn a_tally_without_a_predicate_hears_the_calls_own_progress() {
     let heard = Mutex::new(Vec::new());
     let tally = Tally::new().on_progress(|done, total| heard.lock().unwrap().push((done, total)));
-    let _ = run(Control::listening(&tally), CALL, |call| {
+    let _ = run(ControlRef::listening(&tally), CALL, |call| {
         call.progress(1, Some(3));
         call.within(COUNTED, |inner| {
             inner.progress(5, Some(5));
@@ -96,7 +96,7 @@ fn a_tally_without_a_predicate_hears_the_calls_own_progress() {
 #[test]
 fn an_unknown_total_contributes_done_until_the_scope_reports_a_total() {
     let tally = Tally::summing(counted);
-    let _ = run(Control::listening(&tally), CALL, |call| {
+    let _ = run(ControlRef::listening(&tally), CALL, |call| {
         call.within(COUNTED, |stage| {
             stage.progress(3, None);
             assert_eq!(tally.poll(), Some((3, Some(3))));
@@ -112,7 +112,7 @@ fn an_unknown_total_contributes_done_until_the_scope_reports_a_total() {
 fn the_calls_own_progress_is_polled_once_per_move() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::<Named>::new();
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.within(Named("other"), |other| {
             other.progress(5, Some(5));
             Ok::<(), Interruption>(())
@@ -130,7 +130,7 @@ fn the_calls_own_progress_is_polled_once_per_move() {
 fn summing_adds_the_counted_scopes_at_any_depth() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted);
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.progress(7, Some(7));
         call.within(COUNTED, |counted| {
             counted.progress(3, Some(10));
@@ -153,7 +153,7 @@ fn a_reused_tally_reports_each_calls_own_progress() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::<Named>::new();
     for done in [1, 2] {
-        let _ = run(Control::listening(&progress), CALL, |call| {
+        let _ = run(ControlRef::listening(&progress), CALL, |call| {
             call.progress(done, Some(3));
             Ok::<(), Interruption>(())
         });
@@ -166,7 +166,7 @@ fn a_reused_tally_reports_each_calls_own_progress() {
 fn summing_never_counts_the_root() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted);
-    let _ = run(Control::listening(&progress), COUNTED, |call| {
+    let _ = run(ControlRef::listening(&progress), COUNTED, |call| {
         call.progress(7, Some(7));
         call.within(COUNTED, |counted| {
             counted.progress(1, Some(4));
@@ -181,7 +181,7 @@ fn summing_never_counts_the_root() {
 fn a_stated_total_holds_from_the_first_report_as_stages_start() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted).with_total(14);
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.within(COUNTED, |first| {
             first.progress(3, Some(7));
             seen.lock().unwrap().extend(progress.poll());
@@ -204,7 +204,7 @@ fn a_stated_total_holds_from_the_first_report_as_stages_start() {
 fn a_stage_that_ends_where_it_reported_calls_nothing_more() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted);
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.within(COUNTED, |counted| {
             counted.progress(4, Some(4));
             seen.lock().unwrap().extend(progress.poll());
@@ -228,7 +228,7 @@ fn nothing_is_handed_over_before_a_scope_reports() {
     for progress in &listeners {
         seen.lock().unwrap().extend(progress.poll());
         // A call whose counted scopes, if any, never report.
-        let _ = run(Control::listening(progress), CALL, |call| {
+        let _ = run(ControlRef::listening(progress), CALL, |call| {
             call.within(Named("other"), |_| Ok::<(), Interruption>(()))
         });
         seen.lock().unwrap().extend(progress.poll());
@@ -246,7 +246,7 @@ fn a_new_call_hands_over_nothing_of_the_last_one() {
     ];
     for progress in &listeners {
         // A call whose progress no report took.
-        let _ = run(Control::listening(progress), CALL, |call| {
+        let _ = run(ControlRef::listening(progress), CALL, |call| {
             call.progress(2, Some(2));
             call.within(COUNTED, |counted| {
                 counted.progress(2, Some(2));
@@ -254,7 +254,7 @@ fn a_new_call_hands_over_nothing_of_the_last_one() {
             })
         });
         // The next call reports nothing.
-        let _ = run(Control::listening(progress), CALL, |call| {
+        let _ = run(ControlRef::listening(progress), CALL, |call| {
             call.within(Named("other"), |_| Ok::<(), Interruption>(()))
         });
         seen.lock().unwrap().extend(progress.poll());
@@ -272,7 +272,7 @@ fn a_report_that_overlaps_the_next_call_hands_over_only_what_calls_reported() {
         std::thread::scope(|threads| {
             let calls = threads.spawn(|| {
                 for _ in 0..20_000 {
-                    let _ = run(Control::listening(progress), CALL, |call| {
+                    let _ = run(ControlRef::listening(progress), CALL, |call| {
                         call.progress(1, Some(1));
                         call.within(COUNTED, |counted| {
                             counted.progress(1, Some(1));
@@ -295,7 +295,7 @@ fn a_report_that_overlaps_the_next_call_hands_over_only_what_calls_reported() {
 fn a_first_report_of_nothing_done_is_handed_over() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::<Named>::new();
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.progress(0, None);
         Ok::<(), Interruption>(())
     });
@@ -309,7 +309,7 @@ fn a_reused_tally_hears_each_call_that_ends_on_the_same_numbers() {
     let listeners = [Tally::<Named>::new(), Tally::summing(counted)];
     for progress in &listeners {
         for _ in 0..2 {
-            let _ = run(Control::listening(progress), CALL, |call| {
+            let _ = run(ControlRef::listening(progress), CALL, |call| {
                 call.progress(2, Some(2));
                 call.within(COUNTED, |counted| {
                     counted.progress(2, Some(2));
@@ -327,9 +327,9 @@ fn a_reused_tally_hears_each_call_that_ends_on_the_same_numbers() {
 fn a_call_opened_inside_another_is_the_one_heard() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted);
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.within(COUNTED, |counted| {
-            let _ = run(Control::listening(&progress), CALL, |inner| {
+            let _ = run(ControlRef::listening(&progress), CALL, |inner| {
                 inner.within(COUNTED, |counted| {
                     counted.progress(1, Some(1));
                     Ok::<(), Interruption>(())
@@ -347,9 +347,9 @@ fn a_call_opened_inside_another_is_the_one_heard() {
 fn an_older_call_cannot_add_scopes_after_a_new_call_opens() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted);
-    let _ = run(Control::listening(&progress), CALL, |outer| {
+    let _ = run(ControlRef::listening(&progress), CALL, |outer| {
         outer.within(COUNTED, |parent| {
-            let _ = run(Control::listening(&progress), CALL, |_| {
+            let _ = run(ControlRef::listening(&progress), CALL, |_| {
                 Ok::<(), Interruption>(())
             });
             for scope in [outer, parent] {
@@ -369,9 +369,9 @@ fn an_older_call_cannot_add_scopes_after_a_new_call_opens() {
 fn an_older_call_cannot_report_after_a_silent_call_opens() {
     let seen = Mutex::new(Vec::new());
     for progress in [Tally::new(), Tally::summing(counted)] {
-        let _ = run(Control::listening(&progress), CALL, |outer| {
+        let _ = run(ControlRef::listening(&progress), CALL, |outer| {
             outer.within(COUNTED, |counted| {
-                let _ = run(Control::listening(&progress), CALL, |_| {
+                let _ = run(ControlRef::listening(&progress), CALL, |_| {
                     Ok::<(), Interruption>(())
                 });
                 // The new call reused the root slot or cleared all summed slots.
@@ -396,7 +396,7 @@ fn a_stated_total_is_handed_over_whatever_the_scopes_state() {
         if let Some(total) = stated {
             progress = progress.with_total(total);
         }
-        let _ = run(Control::listening(&progress), CALL, |call| {
+        let _ = run(ControlRef::listening(&progress), CALL, |call| {
             call.within(COUNTED, |counted| {
                 counted.progress(3, Some(7));
                 seen.lock().unwrap().extend(progress.poll());
@@ -414,7 +414,7 @@ fn a_stated_total_is_handed_over_whatever_the_scopes_state() {
 fn a_stated_total_never_adds_the_scopes_totals() {
     let seen = Mutex::new(Vec::new());
     let progress = Tally::summing(counted).with_total(14);
-    let _ = run(Control::listening(&progress), CALL, |call| {
+    let _ = run(ControlRef::listening(&progress), CALL, |call| {
         call.within(COUNTED, |first| {
             first.progress(1, Some(u64::MAX));
             call.within(COUNTED, |second| {
