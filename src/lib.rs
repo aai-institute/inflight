@@ -40,6 +40,18 @@ pub enum Interruption {
     Rule(&'static str),
 }
 
+/// Its cause, as an error message names it: "interrupted by a signal".
+impl std::fmt::Display for Interruption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signal => f.write_str("a signal"),
+            Self::Deadline => f.write_str("its deadline"),
+            Self::Requested => f.write_str("the caller"),
+            Self::Rule(name) => write!(f, "the rule {name}"),
+        }
+    }
+}
+
 /// An error that is either a call's interruption or the algorithm's own.
 pub trait Interrupting: From<Interruption> {
     /// The interruption this error carries, however wrapped; `None` for the algorithm's own error.

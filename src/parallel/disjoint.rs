@@ -189,6 +189,12 @@ impl<I> Partition<I> {
         }
     }
 
+    /// The bytes it holds on the heap: its listed indices and its sets.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.listed) + size_of_val(&*self.sets)
+    }
+
     /// The listed sets' indices, in turn.
     #[must_use]
     pub fn listed(&self) -> &[I] {
