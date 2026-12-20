@@ -57,7 +57,8 @@ Ready-made:
 | `()` | nothing |
 | `Timings::new()` | the time spent in each kind of scope; `totals()` maps each `Reports::name` to its summed time |
 | `Collect::new(\|event\| ..)` | the events its closure picks, as it maps them; `into_inner()` hands them over in order |
-| `Tally::summing(\|scope\| ..)`, `Tally::new()` | one count over the call: the summed progress of the scopes it picks, or the call's by one rule (its own progress, else its parts' summed); `.with_total(total)` states the total; `.on_progress(\|done, total\| ..)` hands each count that moved to a closure on the reporting thread, else `poll()` reads it |
+| `Tally::summing(\|scope\| ..)`, `Tally::new()` | one count over the call: the summed progress of the scopes it picks, or the call's by the log's rule (its own progress, else its parts' summed); `.with_total(total)` states the total; `.on_progress(\|done, total\| ..)` hands each count that moved to a closure on the reporting thread, else `poll()` reads it |
+| `log::Log::new(sink, threshold, bars)` | the call as a log, the lines at or above `threshold`, into a `log::Sink`; see [the log](#the-log) |
 
 ```rust
 let timings = Timings::new();
@@ -197,6 +198,26 @@ impl<S: Reports, L: Listen<S>> Listen<S> for Quiet<L> {
 
 - `&(a, b)` passes two listeners; both hear everything, `a` first. Nest pairs for more: `&(a, (b, c))`. Tokens pair the same way.
 - `&l` and `Box<dyn Listen<S>>` are listeners too. An optional listener: `let shown: &dyn Listen<S> = bar.as_ref().map_or(&(), |b| b);`
+
+## The log
+
+A log is a listener that writes a call as a person reads it: each scope opening with its wording (`Display`), the events inside indented beneath, each scope closing with how it ended and its time. A threshold keeps the lines at or above a `Level`; the scopes it hides pass their events up to the nearest one it shows.
+
+```rust
+struct Stderr;
+
+impl log::Sink for Stderr {
+    fn record(&self, record: log::Record) {
+        eprintln!("{record}");                     // indented, "sweep done in 1.2 ms"
+    }
+}
+
+let log = log::Log::new(Arc::new(Stderr), Level::Info, false);
+solve(&mut blocks, &Control::new().observed_by(&log))?;
+```
+
+- **Lines never interleave.** Lines from the thread that opened the call are written as they happen. A scope opened on another thread, or beside a sibling still open, is held and written whole as it closes.
+- **Bars.** With `bars`, each scope at `Info` that has a reading gets a bar: the sink hears `Bar::Opened` with the scope's name, which labels the bar under the line that words the scope, then its readings, and `Bar::Closed`. A scope's reading is its own count once it reports one, else the convergence reported in it or rising from an open part, else its parts' counts summed, a part being a child at a finer level. A count draws a share and the time left at the whole count's pace; a convergence draws the way from its first estimate to `tol` on a log scale, and may go back.
 
 ## Python
 

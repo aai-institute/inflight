@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Work::each(items)`: a count's work as items of unequal size, run as `Scope::each`'s are; the caller states the total and advances the count as each gets done (#91).
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built; `Scope::hears(level)` asks the call's listeners (#91).
+- `log::Log`: a listener that writes a call as lines a person reads top to bottom, the library's own wording (`Display`) laid out by depth with each scope's time, into a `log::Sink`. A worker thread's scopes are held and written whole. With bars on, each scope at `Info` with a reading gets a bar, labelled by the scope's name, and drawn at its last reading before it goes (#91).
+- `log::Bytes` and `log::Seconds`: a byte count and a duration as a log line words them (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
 
@@ -24,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `Control<'_, S>`, the borrowed control a call takes, is `ControlRef<'_, S>`; `Control` is now the caller's builder. `try_run`, `run_fallible` and `run` take `impl Into<ControlRef<'_, S>>`, so `&control` passes; an entry point does the same (#91).
 - **Breaking:** `Scope::event` takes the event's level, `scope.event(Level::Debug, || ..)`, and `Listen::event` hears it, `fn event(&self, level: Level, event: &S::Event)` (#91).
-- `Tally::new()` counts by one rule: the call's own progress once it reports one, else its parts' counts summed, a part being a scope at a finer level than the one it sits in. A call that counted nothing itself was counted as nothing (#91).
+- `Tally::new()` counts by one rule, the one a log's bars use: the call's own progress once it reports one, else its parts' counts summed, a part being a scope at a finer level than the one it sits in. A call that counted nothing itself was counted as nothing (#91).
 
 ## [0.7.3] - 2026-12-17
 

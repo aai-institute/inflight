@@ -9,6 +9,7 @@ mod controls;
 mod count;
 pub mod each;
 mod listeners;
+pub mod log;
 mod observe;
 #[cfg(feature = "pack")]
 pub mod pack;
