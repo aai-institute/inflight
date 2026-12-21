@@ -99,18 +99,18 @@ let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &(
 
 `interruptible_with` also runs a hook on the main thread at every wake and once after the work ends. If the hook raises, the work is interrupted and that exception is raised.
 
-Two types turn a Python function's keyword arguments into inflight:
+Two types turn a Python call into inflight:
 
 - `Limits::new(timeout)?` is a token that interrupts any computation after `timeout` seconds, raising `TimeoutError`; a bad `timeout` is a `ValueError`.
-- `ProgressCallback::new(progress)` is a listener that hands the call's own progress to a Python `progress(done, total)`, and `ProgressCallback::summing(progress, |scope| ..)` the summed progress of the scopes it picks; `.with_total(total)` states the total, for a caller that knows it before its stages start, and `ProgressCallback::from_tally(progress, tally)` takes a library's own `Tally`. Call its `report(py)` from `interruptible_with`'s hook, on one thread; it calls Python only once a scope has reported, never twice in a call with the same numbers, and does nothing without a callable. A reused callback hears each call alone; if calls overlap, only the latest is heard, so give overlapping calls separate callbacks.
+- `Logging::new(py, "mylib")?` sends the call's log to the Python logger `mylib`, at the logger's level, and, at `INFO` or finer, draws the rows with tqdm on a terminal or in a notebook; elsewhere an open scope says where it stands in a line after 10 s, 30 s and then each minute. Its `listener()` hears the call, and its `drain(py)`, from `interruptible_with`'s hook, hands what the call logged to Python on the main thread. A logger that keeps nothing gets no listener, and the call pays nothing. Trace lines go out at level 5, which `name_trace_level(py)`, called as your module is imported, names `TRACE`.
+
+`logged` puts the three together, a signal, a `timeout` and the log:
 
 ```rust
-let limits = inflight::Limits::new(timeout)?;
-let progress = inflight::ProgressCallback::new(progress);
-let outcome = inflight::interruptible_with(py, |py| progress.report(py), |signal| {
-    solve(Control::new(&(signal, &limits), &progress))
-})?;
+let outcome = inflight::logged(py, "mylib", timeout, |control| solve(control).map_err(to_py))?;
 ```
+
+`logged_here` does the same on the calling thread, for work too short to be worth a thread of its own (some 25–30 µs a call): a `timeout` still interrupts it, a signal waits for its end, and so does its log.
 
 `Interruption` converts to `PyErr`: `Signal` to `KeyboardInterrupt`, `Deadline` to `TimeoutError`, `Requested` and `Rule` to `InterruptedError`.
 

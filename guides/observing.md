@@ -218,7 +218,7 @@ solve(&mut blocks, Control::listening(&log))?;
 
 ## Python
 
-`interruptible(py, |signal| ..)` hands the work a `Flag` that a signal raises: pass it as a token. `interruptible_with(py, on_wake, work)` runs `on_wake` on the main thread at every signal check, and `ProgressCallback::report(py)` there hands the call's progress to a Python callable; see the README.
+`interruptible(py, |signal| ..)` hands the work a `Flag` that a signal raises: pass it as a token. `interruptible_with(py, on_wake, work)` runs `on_wake` on the main thread at every signal check, and `Logging::drain(py)` there hands what the call logged to a Python logger, its rows drawn by tqdm on a console; `logged(py, logger, timeout, work)` does all of it. See the README.
 
 ## Rules that hold
 

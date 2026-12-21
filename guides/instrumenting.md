@@ -53,7 +53,7 @@ impl fmt::Display for SolveEvent { .. }
   | `Trace` | anything finer | anything finer |
 
   A scope's level is what `level` returns, `Info` unless you override it. An event's level is chosen where you report it: `scope.warn(..)`, `info`, `debug` or `trace` (step 4). A log at `Info` writes the `Warn` and `Info` lines and hides the finer ones. Each open scope a log's threshold reaches has a row of its own, so make a scope of what a person would want a line for.
-- `Display` is the wording a log writes: the scope's line as it opens, the event's line. Say what a person needs, with the numbers that identify it (a block, a column), in the library's own terms.
+- `Display` is the wording a log writes: the scope's line as it opens, the event's line. Say what a person needs, with the numbers that identify it (a block, a column), in the library's own terms. In Python, a scope's progress row is labelled by its wording up to the first `: `, so put the name first and the parameters after it: `solve: 40 columns, tol = 1e-8` has the row `solve`.
 - `name` is the same for every scope of a kind: `Sweep { block }` is `"sweep"` for every block. Listeners such as `Timings` sum under it.
 - Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. A listener written for one then cannot be passed to the other.
 - An entry point that reports nothing and only checks still names its call, with a unit struct whose `Event` is `std::convert::Infallible`:

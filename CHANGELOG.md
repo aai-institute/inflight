@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built, `false` by default; `Scope::hears(level)` asks the call's listeners (#91).
 - `log::Log`: a listener that writes a call as lines a person reads top to bottom, the library's own wording (`Display`) laid out by depth with each scope's time, into a `log::Sink`. A worker thread's scopes are held and written whole. With `bars` on, each open scope the threshold reaches has a row, which the sink hears open, change as the scope itself counts or converges, and close (#91).
 - Feature `tracing`: `log::Spans`, a listener that reports a call as `tracing` spans and events under a target, at their levels (#91).
+- Python: `Logging` sends a call's log to a Python logger at its level, its open scopes drawn as tqdm rows on a console, and said in a line after 10 s, 30 s and each minute elsewhere; `logged(py, logger, timeout, work)` runs work under a `Limits` and a signal, logged there, and `logged_here` on the calling thread, for work too short to be worth a thread of its own (#91).
+- Python: `name_trace_level(py)` names level 5 `TRACE`, for a library's module to call as it is imported (#91).
 - `log::Bytes` and `log::Seconds`: a byte count and a duration as a log line words them (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
@@ -29,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `Scope::within_as` is `Scope::nest_as`: it starts a nested call, as `nest` does (#91).
 - **Breaking:** the trait `Within` is `Nests`: `impl Nests<Inner> for Outer` is what the `nest` methods ask for, while `within` stays in the scope's own vocabulary (#91).
 - **Breaking:** `Nests::event` returns the outer vocabulary's event, not an `Option` of one: a mapping no longer drops an inner event. `Nests::event_level` gives an inner call's events a finer level (#91).
+
+### Removed
+
+- **Breaking:** `ProgressCallback`. A Python call logs through `Logging` instead, its rows drawn by tqdm; a Rust caller polls a `Tally` (#91).
 
 ## [0.7.3] - 2026-12-17
 
