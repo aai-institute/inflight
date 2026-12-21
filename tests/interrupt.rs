@@ -3,7 +3,7 @@
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use inflight::{run, Control, Deadline, Flag, Interrupt, Interruption, Outcome, Reports};
+use inflight::{run, Control, Deadline, Flag, Interrupt, Interruption, Level, Outcome, Reports};
 mod common;
 use common::{CountsChecks, Named, Recorder, CALL};
 
@@ -82,7 +82,7 @@ fn a_pair_asks_the_first_first_and_both_hear() {
     let listeners = (&left, &right);
     let outcome = run(Control::new(&tokens, &listeners), CALL, |call| {
         call.within(Named("block"), |block| {
-            block.event(|| 5);
+            block.event(Level::Info, || 5);
             block.check()
         })
     });
@@ -129,7 +129,7 @@ fn checks_reach_the_call_through_unheard_scopes() {
     let outcome = run(Control::new(&flag, &()), CALL, |call| {
         call.within(Named("block"), |block| {
             block.within(Named("run"), |run| {
-                run.event(|| unreachable!("unheard"));
+                run.event(Level::Info, || unreachable!("unheard"));
                 flag.raise(Interruption::Signal);
                 run.check()
             })

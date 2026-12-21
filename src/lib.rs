@@ -19,8 +19,8 @@ mod tally;
 pub use controls::{Control, Deadline, Flag, Interrupt};
 pub use listeners::{Collect, Rule, Timings};
 pub use observe::{
-    hear, run, run_fallible, try_run, Closed, Ended, Listen, Opened, Progress, Reports, Scope,
-    Within,
+    hear, run, run_fallible, try_run, Closed, Ended, Level, Listen, Opened, Progress, Reports,
+    Scope, Within,
 };
 #[cfg(feature = "pyo3")]
 pub use python::{interruptible, interruptible_with, Limits, ProgressCallback};
