@@ -37,6 +37,9 @@ impl inflight::Reports for SolveScope {
         }
     }
 }
+
+impl fmt::Display for SolveScope { .. }          // "solve", "sweep 3", ..: a log's wording
+impl fmt::Display for SolveEvent { .. }
 ```
 
 - Events are owned values. Building one costs nothing when no listener hears it (step 4).
@@ -47,9 +50,10 @@ impl inflight::Reports for SolveScope {
   | `Warn` | none: a warning is an event | something the caller should know: a value was clamped, a direction was left unidentified |
   | `Info` | the call and its phases, such as setup and solve | what the call was given and what it produced: the problem's size, the method chosen, the final residual |
   | `Debug` | one part of a phase, such as one block | what that part saw |
-  | `Trace` | one iteration | what that iteration saw |
+  | `Trace` | anything finer | anything finer |
 
-  A scope's level is what `level` returns, `Info` unless you override it. An event's level is chosen where you report it: `scope.warn(..)`, `info`, `debug` or `trace` (step 4).
+  A scope's level is what `level` returns, `Info` unless you override it. An event's level is chosen where you report it: `scope.warn(..)`, `info`, `debug` or `trace` (step 4). A log at `Info` writes the `Warn` and `Info` lines and hides the finer ones. Each open scope a log's threshold reaches has a row of its own, so make a scope of what a person would want a line for.
+- `Display` is the wording a log writes: the scope's line as it opens, the event's line. Say what a person needs, with the numbers that identify it (a block, a column), in the library's own terms.
 - `name` is the same for every scope of a kind: `Sweep { block }` is `"sweep"` for every block. Listeners such as `Timings` sum under it.
 - Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. A listener written for one then cannot be passed to the other.
 - An entry point that reports nothing and only checks still names its call, with a unit struct whose `Event` is `std::convert::Infallible`:
@@ -247,5 +251,6 @@ Where to put them:
 
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap, at its level. Callers who want less set a coarser threshold; nobody can get more than you report.
+- **Bound what a held part reports.** A log holds a part that runs on a worker thread until it closes, then writes it whole; per-iteration events at `Trace` in a part that runs long are held that long. Report a part's summary as it closes, not each of its steps, where steps are many.
 - Many short tasks: one scope for the scheduler, its count advanced a chunk at a time, and a lazy event, rather than a scope per task. `each` checks before every item, so it suits items of a microsecond or more.
 - **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind a microsecond of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.

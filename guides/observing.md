@@ -51,6 +51,7 @@ Ready-made:
 | `Timings::new()` | the time spent in each kind of scope; `totals()` maps each `Reports::name` to its summed time |
 | `Collect::new(\|event\| ..)` | the events its closure picks, as it maps them; `into_inner()` hands them over in order |
 | `Tally::summing(\|scope\| ..)`, `Tally::new()` | one count over the call: the summed progress of the scopes it picks, or the call's own; `.with_total(total)` states the total; `.on_progress(\|done, total\| ..)` hands each count that moved to a closure on the reporting thread, else `poll()` reads it |
+| `log::Log::new(sink, threshold, bars)` | the call as a log, the lines at or above `threshold`, into a `log::Sink`; see [the log](#the-log) |
 
 ```rust
 let timings = Timings::new();
@@ -193,6 +194,26 @@ impl<S: Reports, L: Listen<S>> Listen<S> for Quiet<L> {
 
 - `&(a, b)` passes two listeners; both hear everything, `a` first. Nest pairs for more: `&(a, (b, c))`. Tokens pair the same way.
 - `&l` and `Box<dyn Listen<S>>` are listeners too. An optional listener: `let shown: &dyn Listen<S> = bar.as_ref().map_or(&(), |b| b);`
+
+## The log
+
+A log is a listener that writes a call as a person reads it: each scope opening with its wording (`Display`), the events inside indented beneath, each scope closing with how it ended and its time. A threshold keeps the lines at or above a `Level`; the scopes it hides pass their events up to the nearest one it shows.
+
+```rust
+struct Stderr;
+
+impl log::Sink for Stderr {
+    fn record(&self, record: log::Record) {
+        eprintln!("{record}");                     // indented, "sweep done in 1.2 ms"
+    }
+}
+
+let log = log::Log::new(Arc::new(Stderr), Level::Info, false);
+solve(&mut blocks, Control::listening(&log))?;
+```
+
+- **Lines never interleave.** Lines from the thread that opened the call are written as they happen. A scope opened on another thread, or beside a sibling still open, is held and written whole as it closes.
+- **Rows.** With `bars`, each scope the threshold reaches has a row from its opening to its closing: the sink hears `Bar::Opened` with the scope's text, its level, its depth and the row it sits under, then `Bar::Count` and `Bar::Converging` as the scope itself reports them, and `Bar::Closed`. Nothing is summed: a scope that reports neither has a row that shows only how long it has run.
 
 ## Python
 

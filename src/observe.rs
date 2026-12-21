@@ -18,7 +18,7 @@ pub enum Level {
     Info,
     /// The parts inside a phase.
     Debug,
-    /// Per iteration.
+    /// The finest.
     Trace,
 }
 
