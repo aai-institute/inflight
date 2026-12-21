@@ -55,10 +55,10 @@ fn a_nested_call_joins_the_outer_tree_under_its_root() {
             rung.event(Level::Info, || OuterEvent::Iteration);
             let inner = rung.nest(|control| {
                 Ok::<_, Interruption>(run(control, INNER, |inner| {
-                    inner.progress(1, Some(2));
+                    inner.count(2, "blocks").advance(1);
                     inner.within(Named("block"), |block| {
                         block.event(Level::Info, || 42);
-                        block.progress(1, Some(1));
+                        block.count(1, "steps").complete();
                         Ok(())
                     })
                 }))
@@ -93,7 +93,7 @@ fn an_inlined_call_s_root_reports_as_the_scope_that_runs_it() {
     let _ = run(Control::new(&(), &recorder), OuterScope::Rung(0), |solve| {
         solve.nest_inline(|control| {
             run(control, INNER, |inner| {
-                inner.progress(1, Some(2));
+                inner.count(2, "blocks").advance(1);
                 inner.event(Level::Info, || 7);
                 inner.within(Named("block"), |_| Ok(()))
             })
@@ -112,6 +112,24 @@ fn an_inlined_call_s_root_reports_as_the_scope_that_runs_it() {
     assert_eq!(solve.ended(), Some(Ended::Completed));
     let scopes: Vec<_> = solve.children.iter().map(|(scope, _)| scope).collect();
     assert_eq!(scopes, [&OuterScope::Inner("block")]);
+}
+
+// The scope counts columns: an inlined root's steps would overwrite them.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "count steps in a part of its own")]
+fn an_inlined_root_that_counts_in_a_counting_scope_is_caught_in_debug_builds() {
+    let (recorder, _outbox) = Recorder::<OuterScope>::new();
+    let _ = run(Control::new(&(), &recorder), OUTER, |solve| {
+        solve.count(2, "columns").advance(1);
+        solve.nest_inline(|control| {
+            run(control, INNER, |inner| {
+                inner.count(100, "steps").advance(50);
+                Ok(())
+            })
+            .into_result()
+        })
+    });
 }
 
 #[test]
@@ -177,15 +195,16 @@ fn a_nested_roots_progress_is_its_twins_and_leaves_the_outer_count_alone() {
     let (recorder, outbox) = Recorder::<OuterScope>::new();
     let _ = run(Control::new(&(), &(&tally, &recorder)), OUTER, |call| {
         call.within(OuterScope::Rung(1), |rung| {
+            let calls = rung.count(2, "calls");
             for _ in 0..2 {
                 rung.nest(|control| {
                     run(control, INNER, |inner| {
-                        inner.advance(500, Some(1000));
+                        inner.count(1000, "steps").advance(500);
                         Ok(())
                     })
                     .into_result()
                 })?;
-                rung.advance(1, Some(2));
+                calls.advance(1);
             }
             Ok::<_, Interruption>(())
         })
@@ -193,8 +212,11 @@ fn a_nested_roots_progress_is_its_twins_and_leaves_the_outer_count_alone() {
     assert_eq!(
         tally.progress(),
         [
+            (0, Some(2)),
+            (0, Some(1000)),
             (500, Some(1000)),
             (1, Some(2)),
+            (0, Some(1000)),
             (500, Some(1000)),
             (2, Some(2))
         ],

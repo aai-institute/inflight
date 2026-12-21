@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -294,7 +295,9 @@ pub struct Scope<'s, S: Reports> {
     call: &'s Call<'s>,
     // How it ended, when known before the drop; otherwise the drop infers it.
     ended: OnceLock<Ended>,
-    // Summed by `advance`, so reports from several threads stay in order.
+    // Whether its one count has opened.
+    counted: AtomicBool,
+    // Summed by `Work::advance`, so reports from several threads stay in order.
     done: Mutex<u64>,
 }
 
@@ -376,6 +379,7 @@ impl<'s, S: Reports> Scope<'s, S> {
             }),
             call,
             ended: OnceLock::new(),
+            counted: AtomicBool::new(false),
             done: Mutex::new(0),
         }
     }
@@ -411,41 +415,41 @@ impl<'s, S: Reports> Scope<'s, S> {
         self.nest(|control| try_run(control, root, body))
     }
 
-    /// This scope's count of `total` units of work, each a `unit` ("domains", "vertices"): the
-    /// total is stated now, as none done, and the [`Work`] it returns counts them.
-    pub fn count(&self, total: usize, unit: &'static str) -> Work<'_, S> {
+    /// This scope's count of its work, each unit a `unit` ("domains", "vertices"), and `None` for
+    /// a `total` that is unknown: it opens as none done, and the [`Work`] it returns counts.
+    ///
+    /// A scope has one count: work counted in another unit is a part of its own, in
+    /// [`within`](Self::within). Debug builds panic on a second count, an inlined call's
+    /// ([`nest_inline`](Self::nest_inline)) included where something hears it.
+    pub fn count(&self, total: impl Into<Option<usize>>, unit: &'static str) -> Work<'_, S> {
         self.counting(unit);
-        let total = total as u64;
-        self.progress(0, Some(total));
+        let total = total.into().map(|total| total as u64);
+        self.report(|_| 0, |_| total);
         Work { scope: self, total }
     }
 
     fn counting(&self, unit: &'static str) {
+        debug_assert!(
+            !self.counted.swap(true, Ordering::Relaxed),
+            "a scope has one count, and this one already counts: count {unit} in a part of its own"
+        );
         if let Some(listener) = self.listener() {
             listener.counting(unit);
         }
     }
 
-    /// Reports how far this scope got; a later `advance` adds to it. For a total that is unknown
-    /// or grows: [`count`](Self::count) states a known one once.
-    pub fn progress(&self, done: u64, total: Option<u64>) {
-        self.report(|_| done, total);
-    }
-
-    /// Adds `by` units to this scope's progress and reports it, in order across threads.
-    pub fn advance(&self, by: u64, total: Option<u64>) {
-        self.report(|done| done + by, total);
-    }
-
     // Under the lock, so reports reach the listener in the order they were counted. Unheard, a
     // count is kept by no one: its threads share no lock.
-    fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>) {
+    fn report(&self, next: impl FnOnce(u64) -> u64, total: impl FnOnce(u64) -> Option<u64>) {
         let Some(listener) = self.listener() else {
             return;
         };
         let mut done = lock(&self.done);
         *done = next(*done);
-        listener.progress(Progress { done: *done, total });
+        listener.progress(Progress {
+            done: *done,
+            total: total(*done),
+        });
     }
 
     /// This scope's convergence to `tol`, for an iterative scope whose work is not a count of
@@ -531,7 +535,8 @@ impl<'s, S: Reports> Scope<'s, S> {
 
     /// As [`nest`](Self::nest), for an inner call that is this scope's own work: its root opens no
     /// scope here. What the root counts, converges on and reports is this scope's, and the scopes
-    /// inside it open inside this one.
+    /// inside it open inside this one. A scope that counts its own work has no room for a root's
+    /// count: nest such a call in a scope of its own.
     ///
     /// # Errors
     /// `body`'s error.
@@ -579,21 +584,22 @@ impl<'s, S: Reports> Scope<'s, S> {
     }
 }
 
-/// A scope's count of a known total, from [`Scope::count`]. It reports from any thread, in order.
+/// A scope's count, from [`Scope::count`]. It reports from any thread, in order.
 pub struct Work<'w, S: Reports> {
     scope: &'w Scope<'w, S>,
-    total: u64,
+    total: Option<u64>,
 }
 
 impl<'w, S: Reports> Work<'w, S> {
     /// `by` more units done.
     pub fn advance(&self, by: usize) {
-        self.scope.advance(by as u64, Some(self.total));
+        self.scope.report(|done| done + by as u64, |_| self.total);
     }
 
-    /// Every unit done, whatever was counted so far.
+    /// Every unit done: the total, whatever was counted so far, or, of an unknown total, the units
+    /// counted, which are then the total.
     pub fn complete(&self) {
-        self.scope.progress(self.total, Some(self.total));
+        self.scope.report(|done| self.total.unwrap_or(done), Some);
     }
 
     /// Runs `body` as the part `scope` that is one unit, counted once it returns `Ok`.
@@ -715,7 +721,7 @@ impl<I: Reports, S: Nests<I>> Listen<I> for Nest<'_, S> {
         self.0.counting(unit);
     }
     fn progress(&self, progress: Progress) {
-        self.0.progress(progress.done, progress.total);
+        self.0.report(|_| progress.done, |_| progress.total);
     }
     fn converge(&self, convergence: Convergence) {
         self.0.estimate(convergence);

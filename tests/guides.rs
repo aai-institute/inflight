@@ -125,20 +125,18 @@ pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Resul
 // ---- instrumenting: parallel blocks
 
 pub fn solve_parallel(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Outcome<()> {
-    let total = blocks.len() as u64;
     run(control, SolveScope::Solve, |call| {
+        let sweeps = call.count(blocks.len(), "blocks");
         std::thread::scope(|threads| {
             let handles: Vec<_> = blocks
                 .iter_mut()
                 .enumerate()
                 .map(|(block, x)| {
                     threads.spawn(move || {
-                        call.within(SolveScope::Sweep { block }, |sweep| {
+                        sweeps.within(SolveScope::Sweep { block }, |sweep| {
                             x.iter_mut().for_each(|v| *v *= 0.5);
                             sweep.check()
-                        })?;
-                        call.advance(1, Some(total));
-                        Ok(())
+                        })
                     })
                 })
                 .collect();
@@ -181,10 +179,11 @@ impl Reports for Counting {
     }
 }
 
-pub fn count_to(n: u64, control: Control<'_, Counting>) -> Outcome<u64> {
+pub fn count_to(n: usize, control: Control<'_, Counting>) -> Outcome<usize> {
     run(control, Counting, |call| {
-        for i in 0..n {
-            call.progress(i, Some(n));
+        let steps = call.count(n, "steps");
+        for _ in 0..n {
+            steps.advance(1);
             call.check()?;
         }
         Ok(n)

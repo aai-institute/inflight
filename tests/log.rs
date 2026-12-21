@@ -275,7 +275,7 @@ fn a_row_shows_what_its_own_scope_reports_and_nothing_is_summed() {
     let body = |call: &Scope<'_, Step>| {
         for done in [3, 6] {
             call.within(Step::Part(0), |part| {
-                part.progress(done, Some(10));
+                part.count(10, "steps").advance(done);
                 Ok(())
             })?;
         }
@@ -296,7 +296,10 @@ fn a_row_shows_what_its_own_scope_reports_and_nothing_is_summed() {
             _ => None,
         })
         .collect();
-    assert_eq!(counts, [(parts[0], 3), (parts[1], 6)]);
+    assert_eq!(
+        counts,
+        [(parts[0], 0), (parts[0], 3), (parts[1], 0), (parts[1], 6)]
+    );
 }
 
 #[test]
@@ -354,10 +357,10 @@ fn a_scope_on_another_thread_has_its_row_while_its_lines_are_held() {
         std::thread::scope(|threads| {
             threads.spawn(|| {
                 call.within(Step::Part(0), |part| {
-                    part.progress(1, None);
+                    part.count(None, "steps").advance(1);
                     // Its row and its reading are out before it closes.
                     let seen = sink.0.lock().unwrap().len();
-                    assert_eq!(seen, 3);
+                    assert_eq!(seen, 4);
                     Ok::<(), Interruption>(())
                 })
             });

@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Level` (`Warn`, `Info`, `Debug`, `Trace`): how fine a scope or event is. `Reports::level()` places a scope, `Info` by default; `Nests::event_level` places an inner call's events in the outer vocabulary (#91).
 - `Scope::converge(tol)`, whose `Target` takes each error estimate (`estimate(e)`), and `Listen::converge(Convergence)`: how close an iterative scope is to its tolerance. Unlike progress it does not add up across scopes, and it may go back (#91).
-- `Scope::count(total, "unit")`: a scope's count of a known total, stated as it opens. Its `Work` counts: `advance(by)`, `complete()`, and `within(part, body)`, a part that is one unit. `Listen::counting(unit)` hears the unit (#91).
+- `Scope::count(total, "unit")`: a scope's one count, its total stated as it opens, or `None` where it is unknown; debug builds panic on a second one. Its `Work` counts: `advance(by)`, `complete()`, and `within(part, body)`, a part that is one unit. `Listen::counting(unit)` hears the unit (#91).
 - `Scope::each("unit", items)`: a scope's work as items, each one unit of its count and each after a safe point, in a part of its own when `named`. `try_map` and `try_for_each` run them in order; `in_parallel(threads)` on a pool, stopping once one fails; `[largest_first(key).]prepare_serially(prepare).in_parallel(threads).try_map(finish)` prepares one item at a time and finishes each beside the next one's preparing: a failed `prepare` stops the preparing, a failed `finish` does not, and one thread stays on the calling thread (#91).
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built, `false` by default; `Scope::hears(level)` asks the call's listeners (#91).
@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `Scope::progress(done, total)` and `Scope::advance(by, total)` are gone: `let steps = scope.count(total, "steps")` states the total once, `None` if unknown, and `steps.advance(by)` counts. A total can no longer change while a scope counts (#91).
 - **Breaking:** `try_run` returns the body's own `Result<R, E>`, not `Result<Outcome<R>, E>`: an interruption comes back as the error the body returned, which `Interrupting::interruption()` still finds. A caller that wrote `try_run(..)?.into_result()?` writes `try_run(..)?`; `run` and `run_fallible` return an `Outcome` as before, which the compiler now warns of when it is dropped (#91).
 - **Breaking:** `Scope::event` takes the event's level, `scope.event(Level::Debug, || ..)`, and `Listen::event` hears it, `fn event(&self, level: Level, event: &S::Event)`. A listener that takes events now says which levels, and hears none unless it does: one written for 0.7 adds `fn hears(&self, _: Level) -> bool { true }` (#91).
 - **Breaking:** `Scope::within_as` is `Scope::nest_as`: it starts a nested call, as `nest` does (#91).

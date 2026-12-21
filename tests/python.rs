@@ -146,7 +146,7 @@ fn a_console_draws_a_row_for_each_open_scope_with_what_the_scope_reports() {
                     // Both between two drains, which need the interpreter.
                     Python::attach(|_| {
                         target.estimate(1e-4);
-                        solve.advance(3, None);
+                        solve.count(None, "steps").advance(3);
                     });
                     wait_until(|| wrote("draw solve line=1 3/None"));
                     Ok(())
@@ -199,7 +199,7 @@ fn a_console_draws_a_row_for_each_open_scope_with_what_the_scope_reports() {
             format!("draw solve line=1 0/None {}", converging("1.0e0", "")),
             format!(
                 "draw solve line=1 3/None {}",
-                converging("1.0e-4", ", {n_fmt}")
+                converging("1.0e-4", ", {n_fmt} steps")
             ),
             "close solve".to_string(),
         ]

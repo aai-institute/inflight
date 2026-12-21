@@ -114,3 +114,26 @@ fn an_event_is_built_only_for_a_listener_that_says_it_hears_its_level() {
     });
     assert_eq!(lines.heard(), ["Debug 3"]);
 }
+
+#[test]
+fn a_count_of_an_unknown_total_ends_at_what_it_counted() {
+    let heard = AsOne::default();
+    let _ = run(Control::listening(&heard), CALL, |call| {
+        let rows = call.count(None, "rows");
+        rows.advance(3);
+        rows.complete();
+        Ok(())
+    });
+    assert_eq!(heard.progress(), [(0, None), (3, None), (3, Some(3))]);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "count rows in a part of its own")]
+fn a_second_count_of_a_scope_is_caught_in_debug_builds() {
+    let _ = run(Control::default(), CALL, |call| {
+        call.count(2, "columns").advance(1);
+        call.count(3, "rows").advance(1);
+        Ok(())
+    });
+}

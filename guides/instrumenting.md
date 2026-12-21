@@ -144,16 +144,15 @@ Inside a scope you have these calls:
 | Call | Meaning |
 |---|---|
 | `scope.within(child, \|child\| ..)` | Run a part with its own start and end. |
-| `scope.count(total, "unit")` | This scope's count of a known total, stated as none done. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
+| `scope.count(total, "unit")` | This scope's count, opened at none done; `count(None, "unit")` where the total is unknown. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
 | `scope.each("unit", items)` | The scope's work as items, each one unit and each after a safe point: `try_map`, `try_for_each`; `.named(\|index, item\| child)` runs each in a part; `.in_parallel(threads)` on a pool; `.prepare_serially(..).in_parallel(threads)` in two steps, where a failed second step stops no other item. |
-| `scope.progress(done, total)`, `scope.advance(by, total)` | Set or add to a count whose total is unknown or grows; `total` is `Option<u64>`. |
 | `scope.converge(tol)` | An iterative scope's convergence. The `Target` it returns takes each error estimate, `estimate(e)`. It does not add up across scopes, and may go back. |
 | `scope.info(\|\| event)`, `warn`, `debug`, `trace` | Report an event at that level. The closure runs only if someone hears the level. `scope.event(level, \|\| event)` takes a level decided at run time. |
 | `scope.hears(level)` | Whether anyone hears `level`, for work done only to report (a summary over a chunk). |
 | `scope.check()?` | A safe point. Returns `Err(Interruption)` if the call's control interrupts it; tokens answer with `ControlFlow`, and inflight turns a `Break` into this `Err` so that it sits next to your own `?`. |
 | `scope.nest(\|control\| inner(control))` | Run an instrumented inner algorithm inside this scope (step 6). |
 
-A scope has one progress count: `count` opens it at none done, `progress` sets it and `advance` adds to it, so a resumed scope can set where it starts and then advance.
+A scope has one count: work counted in another unit is a part of its own, and debug builds panic on a second count. A resumed scope first advances by what its residue had done.
 
 `try_run`, `within` and `nest` return what their closure returns. How a scope that `try_run` or `within` opened ends follows from that; you never close one by hand:
 

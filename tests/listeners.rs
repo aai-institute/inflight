@@ -81,14 +81,14 @@ fn an_optional_listener_hears_only_when_present() {
         let outcome = run(Control::new(&flag, shown), CALL, |call| {
             call.within(Named("pass"), |pass| {
                 pass.check()?;
-                pass.progress(7, Some(7));
+                pass.count(7, "steps").complete();
                 Ok(7)
             })
         });
         assert_eq!(outcome, Outcome::Completed(7));
         assert_eq!(
             tally.map(|t| t.progress()),
-            verbose.then(|| vec![(7, Some(7))])
+            verbose.then(|| vec![(0, Some(7)), (7, Some(7))])
         );
     }
 }
@@ -247,9 +247,10 @@ impl Listen<Named> for PanicsAtTwo {
 fn a_progress_panic_keeps_the_count() {
     let counts = PanicsAtTwo(AtomicU64::new(0));
     let _ = run(Control::new(&(), &counts), CALL, |call| {
-        call.advance(1, None);
-        let _ = catch_unwind(AssertUnwindSafe(|| call.advance(1, None)));
-        call.advance(1, None);
+        let steps = call.count(None, "steps");
+        steps.advance(1);
+        let _ = catch_unwind(AssertUnwindSafe(|| steps.advance(1)));
+        steps.advance(1);
         Ok(())
     });
     assert_eq!(counts.0.load(Ordering::Relaxed), 3);
