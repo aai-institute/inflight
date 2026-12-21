@@ -100,6 +100,7 @@ impl<E> Interrupting for Halt<E> {
 }
 
 /// What a call that may be interrupted returns.
+#[must_use = "the call may have been interrupted"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome<R, S = ()> {
     /// Ran to the end.

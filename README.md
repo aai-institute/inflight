@@ -8,7 +8,7 @@ Primitives for numerical libraries: interrupt a running computation at the safe 
 
 - **The computation chooses its safe points.** These are places where ending leaves a well-defined state. The caller only decides *whether* to interrupt there. Interruption is cooperative: inflight never preempts a thread, so an interruption takes effect at the next safe point on each thread, and the library must return the interruption it is handed. The contract is in [`guides/instrumenting.md`](guides/instrumenting.md#7-choose-your-safe-points).
 - **Interrupting and listening are separate.** A token answers checks with `Continue` or `Break(Interruption)` and hears nothing; a listener hears what the computation reports and can never interrupt it. Neither gets write access to the computation.
-- **An interruption is an outcome, not an error.** A call returns `Outcome::Completed(result)` or `Outcome::Interrupted { reason, residue }`. The residue is whatever the computation can hand back: nothing, or state you can resume from. An error the computation raised on its own still comes back as an error, and its own ending (a tolerance met) stays in its own vocabulary.
+- **An interruption is told apart from a failure.** The computation's error says which of its values is an interruption (`Interrupting`), and the call then ends interrupted, not failed. `try_run` returns what the body returns, so an entry point keeps its own `Result`. A computation that can be resumed returns an `Outcome` instead, `Completed(result)` or `Interrupted { reason, residue }`, whose residue is the state to resume from. The computation's own ending (a tolerance met) stays in its own vocabulary.
 - **The control is an explicit parameter.** There is no ambient or thread-local state, so it reaches rayon workers and nested calls unchanged.
 - **Every call is named.** A call runs under its root scope, so listeners hear it like any other scope.
 - **One call latches.** The first interruption holds for the rest of the call, so a token that later reads `Continue` again cannot resume a half-interrupted computation.
@@ -24,7 +24,7 @@ impl inflight::Reports for SolveScope {
     fn level(&self) -> Level { .. }                        // Info for a phase, Debug for its parts
 }
 
-pub fn solve(control: Control<'_, SolveScope>) -> Result<Outcome<Solution>, SolveError> {
+pub fn solve(control: Control<'_, SolveScope>) -> Result<Solution, SolveError> {
     inflight::try_run(control, SolveScope::Solve, |call| {
         let blocks = call.count(n_blocks, "blocks");                  // states its total as it opens
         blocks.within(SolveScope::Sweep { block }, |sweep| {          // a part, counted once it completes
@@ -39,7 +39,7 @@ pub fn solve(control: Control<'_, SolveScope>) -> Result<Outcome<Solution>, Solv
 
 An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a bar shows as the way to `tol`.
 
-A scope ends as its closure returns: completed, interrupted, failed or unwound. An error that carries an interruption (`SolveError: Interrupting`) makes the call `Outcome::Interrupted` with that reason; any other error is returned as is. `run` is the same for a body whose only error is an interruption, `run_fallible` for one whose error is `Halt<E>`, `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [`guides/instrumenting.md`](guides/instrumenting.md).
+A scope ends as its closure returns: completed, interrupted, failed or unwound. `try_run` returns the closure's `Result`; an error that carries an interruption (`SolveError: Interrupting`) ends the call interrupted, any other failed. `run`, for a body whose only error is an interruption, and `run_fallible`, for one whose error is `Halt<E>`, return an `Outcome`; `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [`guides/instrumenting.md`](guides/instrumenting.md).
 
 ## Caller side
 
@@ -49,11 +49,10 @@ use std::time::Duration;
 
 let cancel = Flag::new();                      // raise from another thread: cancel.raise(Interruption::Requested)
 let timings = Timings::new();
-let outcome = solve(Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &timings))?;
-match outcome {
-    Outcome::Completed(solution) => ..,
-    Outcome::Interrupted { reason: Interruption::Deadline, .. } => ..,
-    Outcome::Interrupted { reason, .. } => ..,
+match solve(Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &timings)) {
+    Ok(solution) => ..,
+    Err(SolveError::Interrupted(Interruption::Deadline)) => ..,
+    Err(error) => ..,
 }
 ```
 

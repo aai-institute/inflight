@@ -60,7 +60,7 @@ fn a_recorder_keeps_the_tree_in_starting_order() {
 #[test]
 fn advance_continues_from_reported_progress() {
     let tally = AsOne::default();
-    run(Control::new(&(), &tally), CALL, |call| {
+    let _ = run(Control::new(&(), &tally), CALL, |call| {
         call.within(Named("part"), |part| {
             part.progress(500, Some(1000));
             part.advance(1, Some(1000));
@@ -74,7 +74,7 @@ fn advance_continues_from_reported_progress() {
 fn parallel_scopes_each_keep_their_own_record() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    run(Control::new(&(), &recorder), CALL, |call| {
+    let _ = run(Control::new(&(), &recorder), CALL, |call| {
         thread::scope(|threads| {
             for (k, name) in names.into_iter().enumerate() {
                 threads.spawn(move || {
@@ -104,7 +104,7 @@ fn parallel_advances_end_at_their_total() {
     const BLOCKS: u64 = 8;
     for _ in 0..2000 {
         let (recorder, outbox) = Recorder::<Named>::new();
-        run(Control::new(&(), &recorder), CALL, |call| {
+        let _ = run(Control::new(&(), &recorder), CALL, |call| {
             thread::scope(|threads| {
                 for _ in 0..BLOCKS {
                     threads.spawn(|| {

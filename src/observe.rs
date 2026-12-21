@@ -298,25 +298,30 @@ pub struct Scope<'s, S: Reports> {
     done: Mutex<u64>,
 }
 
-/// Runs `body` as one call named `root` under `control`; an error carrying an interruption makes
-/// it [`Outcome::Interrupted`] with that reason, the call's own or one an inner call carried out
-/// with `?`, and any other error wins.
+/// Runs `body` as one call named `root` under `control`, and returns what it returns: an error
+/// that carries an interruption, the call's own or one an inner call carried out with `?`, ends
+/// the call interrupted with that reason, and any other error ends it failed.
 ///
 /// # Errors
-/// The body's error, if it carries no interruption.
+/// The body's error.
 pub fn try_run<S: Reports, R, E: Interrupting>(
     control: Control<'_, S>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
-) -> Result<Outcome<R>, E> {
-    match call(control, root, body) {
-        (Ok(result), _) => Ok(Outcome::Completed(result)),
-        (Err(_), Some(reason)) => Ok(Outcome::Interrupted {
-            reason,
-            residue: (),
-        }),
-        (Err(error), None) => Err(error),
-    }
+) -> Result<R, E> {
+    let call = Call {
+        interrupt: control.interrupt(),
+        latch: OnceLock::new(),
+    };
+    let scope = Scope::new(Some(control.listen()), &root, &call);
+    let result = body(&scope);
+    debug_assert!(
+        result.is_err() || call.latch.get().is_none(),
+        "a check returned Err({:?}), but the body returned Ok: propagate check()'s Err with `?`",
+        call.latch.get()
+    );
+    scope.close(&result);
+    result
 }
 
 /// As [`try_run`], for a body whose error is [`Halt`]: every interruption ends the call as
@@ -329,7 +334,7 @@ pub fn run_fallible<S: Reports, R, E>(
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, Halt<E>>,
 ) -> Result<Outcome<R>, E> {
-    match call(control, root, body).0 {
+    match try_run(control, root, body) {
         Ok(result) => Ok(Outcome::Completed(result)),
         Err(Halt::Interruption(reason)) => Ok(Outcome::Interrupted {
             reason,
@@ -339,37 +344,20 @@ pub fn run_fallible<S: Reports, R, E>(
     }
 }
 
-/// As [`try_run`], for a body whose only error is an interruption.
+/// As [`try_run`], for a body whose only error is an interruption, as an [`Outcome`]:
+/// [`Outcome::holding`] attaches the state a resumable call leaves.
 pub fn run<S: Reports, R>(
     control: Control<'_, S>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, Interruption>,
 ) -> Outcome<R> {
-    try_run(control, root, body).unwrap_or_else(|reason| Outcome::Interrupted {
-        reason,
-        residue: (),
-    })
-}
-
-// The body's result, and the interruption its error carries, if any.
-fn call<S: Reports, R, E: Interrupting>(
-    control: Control<'_, S>,
-    root: S,
-    body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
-) -> (Result<R, E>, Option<Interruption>) {
-    let call = Call {
-        interrupt: control.interrupt(),
-        latch: OnceLock::new(),
-    };
-    let scope = Scope::new(Some(control.listen()), &root, &call);
-    let result = body(&scope);
-    debug_assert!(
-        result.is_err() || call.latch.get().is_none(),
-        "a check returned Err({:?}), but the body returned Ok: propagate check()'s Err with `?`",
-        call.latch.get()
-    );
-    let interrupted = scope.close(&result);
-    (result, interrupted)
+    match try_run(control, root, body) {
+        Ok(result) => Outcome::Completed(result),
+        Err(reason) => Outcome::Interrupted {
+            reason,
+            residue: (),
+        },
+    }
 }
 
 impl<'s, S: Reports> Scope<'s, S> {
@@ -420,7 +408,7 @@ impl<'s, S: Reports> Scope<'s, S> {
     where
         S: Nests<I>,
     {
-        self.nest(|control| call(control, root, body).0)
+        self.nest(|control| try_run(control, root, body))
     }
 
     /// This scope's count of `total` units of work, each a `unit` ("domains", "vertices"): the
@@ -573,9 +561,8 @@ impl<'s, S: Reports> Scope<'s, S> {
             .map_break(|reason| *self.call.latch.get_or_init(|| reason))
     }
 
-    // Ends as `result` says, closing on drop: interrupted with the reason its error carries, the
-    // one place a scope's end and a runner's outcome are decided, so the two always agree.
-    fn close<R, E: Interrupting>(self, result: &Result<R, E>) -> Option<Interruption> {
+    // Ends as `result` says, closing on drop: interrupted with the reason its error carries.
+    fn close<R, E: Interrupting>(self, result: &Result<R, E>) {
         if let Some(&reason) = self.call.latch.get() {
             debug_assert_eq!(
                 E::from(reason).interruption(),
@@ -589,7 +576,6 @@ impl<'s, S: Reports> Scope<'s, S> {
             (Err(_), Some(reason)) => Ended::Interrupted(reason),
             (Err(_), None) => Ended::Failed,
         });
-        interrupted
     }
 }
 

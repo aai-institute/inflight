@@ -68,7 +68,7 @@ impl inflight::Reports for SolveScope {
 
 ## 2. Let your error carry an interruption
 
-`check()?` turns an interruption into your error through `From<Interruption>`. `Interrupting` tells inflight which of your errors *are* that interruption, so it can return `Outcome::Interrupted` for them and pass every other error through:
+`check()?` turns an interruption into your error through `From<Interruption>`. `Interrupting` tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other:
 
 ```rust
 #[derive(Debug)]
@@ -101,7 +101,7 @@ An interruption is imposed from outside. Your algorithm's own ending, such as a 
 
 ```rust
 pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>)
-    -> Result<Outcome<f64>, SolveError>
+    -> Result<f64, SolveError>
 ```
 
 A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point, with no second form that takes none.
@@ -150,16 +150,18 @@ Inside a scope you have these calls:
 
 A scope has one progress count: `count` opens it at none done, `progress` sets it and `advance` adds to it, so a resumed scope can set where it starts and then advance.
 
-How a scope ends follows from what its closure returns; you never close one by hand:
+`try_run`, `within` and `nest` return what their closure returns. How a scope that `try_run` or `within` opened ends follows from that; you never close one by hand:
 
-| The closure | The scope ends | `try_run` returns |
-|---|---|---|
-| returns `Ok` | completed | `Ok(Outcome::Completed(..))` |
-| returns an error whose `interruption()` is `Some(reason)` | interrupted | `Ok(Outcome::Interrupted { reason, .. })`, also for an inner call's own interruption carried out with `?` |
-| returns any other error | failed | `Err(e)`, even if the call was also interrupted (e.g. a parallel sibling was) |
-| panics | unwound | the panic continues |
+| The closure | The scope ends |
+|---|---|
+| returns `Ok` | completed |
+| returns an error whose `interruption()` is `Some(reason)`, also an inner call's own interruption carried out with `?` | interrupted |
+| returns any other error, even if the call was also interrupted (e.g. a parallel sibling was) | failed |
+| panics | unwound, and the panic continues |
 
-An infallible body uses `inflight::run`, whose closure returns `Result<R, Interruption>` and which returns `Outcome<R>`. A body whose error is `Halt<E>` (an interruption or your own `E`) uses `run_fallible`. `Outcome::into_result()` turns an inner call's `Outcome` back into `Result<R, Interruption>` for `?`, and `Outcome::map` changes the result and keeps an interruption.
+A scope an inner call opens under `nest` ends as that call ended, whatever `nest`'s closure returns after it.
+
+Two runners return an `Outcome` instead, `Completed(result)` or `Interrupted { reason, residue }`, for a call that can be resumed (step 5): `inflight::run` for an infallible body, whose closure returns `Result<R, Interruption>`, and `run_fallible` for a body whose error is `Halt<E>` (an interruption or your own `E`). `Outcome::into_result()` turns an inner call's `Outcome` back into `Result<R, Interruption>` for `?`, and `Outcome::map` changes the result and keeps an interruption.
 
 ## 5. Hand back what an interrupted call leaves
 
@@ -208,7 +210,7 @@ call.nest(|control| smooth(x, control).into_result())?;
 
 - The inner call's root, read through `Nests`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
 - Each inner call through the control opens a scope of its own: two calls in one `nest` are two sibling scopes.
-- An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its `Outcome::Interrupted` and go on, or carry it out with `?`, and your call ends interrupted with that reason.
+- An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its interruption and go on, or carry it out with `?`, and your call ends interrupted with that reason.
 - The `Nests` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary already reads itself unchanged.
 - `scope.nest_inline(|control| ..)` runs an inner call that is your scope's own work: its root opens no scope, what it counts, converges on and reports is your scope's, and the scopes inside it open in yours.
 - `scope.nest_as(inner_root, |inner| ..)` runs a part of your own code written in another vocabulary, in a root `inner_root` inside your scope.

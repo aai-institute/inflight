@@ -96,10 +96,7 @@ impl Nests<SmoothScope> for SolveScope {
 
 // ---- instrumenting: the entry point
 
-pub fn solve(
-    blocks: &mut [Vec<f64>],
-    control: Control<'_, SolveScope>,
-) -> Result<Outcome<f64>, SolveError> {
+pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Result<f64, SolveError> {
     try_run(control, SolveScope::Solve, |call| {
         let sweeps = call.count(blocks.len(), "blocks");
         let mut worst = 0.0_f64;
@@ -327,7 +324,7 @@ fn solve_under_a_flag_and_a_deadline() {
         &mut blocks,
         Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &()),
     );
-    assert!(matches!(outcome, Ok(Outcome::Completed(_))));
+    assert!(outcome.is_ok());
 }
 
 #[test]
@@ -336,7 +333,7 @@ fn a_rule_interruption_is_named() {
     let cap = fill_cap(&seen, 3);
     let mut blocks = vec![vec![1.0; 4]; 3];
     match solve(&mut blocks, Control::new(&cap, &cap)) {
-        Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => {}
+        Err(SolveError::Interrupted(reason)) if reason == cap.interruption() => {}
         other => panic!("{other:?}"),
     }
     assert_eq!(cap.interruption(), Interruption::Rule("fill cap"));
@@ -358,12 +355,11 @@ fn rules_and_listeners_compose() {
     let cap = fill_cap(&seen, 1000);
     let stagnation = Stagnation::new(5);
     let mut blocks = vec![vec![1.0; 4]; 2];
-    let outcome = solve(
+    solve(
         &mut blocks,
         Control::new(&(&cap, &stagnation), &(&cap, (&stagnation, &closes))),
     )
     .unwrap();
-    assert!(matches!(outcome, Outcome::Completed(_)));
     assert!(closes.0.load(Relaxed) > 0);
 }
 
@@ -374,10 +370,7 @@ fn a_rule_per_scope_interrupts_the_call() {
     let outcome = solve(&mut blocks, Control::new(&stagnation, &stagnation));
     assert_eq!(
         outcome,
-        Ok(Outcome::Interrupted {
-            reason: Stagnation::INTERRUPTION,
-            residue: ()
-        })
+        Err(SolveError::Interrupted(Stagnation::INTERRUPTION))
     );
 }
 

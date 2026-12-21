@@ -77,7 +77,7 @@ let cap = Rule::new("fill cap", |event: &SolveEvent| {
     matches!(event, SolveEvent::Step { .. }) && seen.fetch_add(1, Relaxed) >= budget
 });
 match solve(&mut blocks, Control::new(&cap, &cap)) {
-    Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => ..,
+    Err(SolveError::Interrupted(reason)) if reason == cap.interruption() => ..,
     ..
 }
 ```

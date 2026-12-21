@@ -73,7 +73,7 @@ fn a_part_counts_as_one_unit_once_it_completes() {
 #[test]
 fn a_target_reports_each_estimate_against_its_tolerance() {
     let lines = Lines::default();
-    run(Control::listening(&lines), CALL, |call| {
+    let _ = run(Control::listening(&lines), CALL, |call| {
         let target = call.converge(1e-8);
         [1e-2, 1e-5].into_iter().for_each(|e| target.estimate(e));
         Ok(())
@@ -84,7 +84,7 @@ fn a_target_reports_each_estimate_against_its_tolerance() {
 #[test]
 fn an_event_is_heard_at_the_level_its_method_names() {
     let lines = Lines::default();
-    run(Control::listening(&lines), CALL, |call| {
+    let _ = run(Control::listening(&lines), CALL, |call| {
         call.warn(|| 1);
         call.info(|| 2);
         call.debug(|| 3);
@@ -100,13 +100,13 @@ impl Listen<Named> for Counts {}
 
 #[test]
 fn an_event_is_built_only_for_a_listener_that_says_it_hears_its_level() {
-    run(Control::listening(&Counts), CALL, |call| {
+    let _ = run(Control::listening(&Counts), CALL, |call| {
         assert!(!call.hears(Level::Warn));
         call.warn(|| unreachable!("nothing hears an event"));
         Ok(())
     });
     let lines = Lines::default();
-    run(Control::new(&(), &(Counts, &lines)), CALL, |call| {
+    let _ = run(Control::new(&(), &(Counts, &lines)), CALL, |call| {
         assert!(!call.hears(Level::Trace));
         call.debug(|| 3);
         call.trace(|| unreachable!("nothing hears trace"));

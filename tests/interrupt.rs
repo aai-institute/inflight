@@ -99,7 +99,7 @@ fn a_pair_asks_the_first_first_and_both_hear() {
 }
 
 fn three_deep_check(control: Control<'_, Named>) {
-    run(control, CALL, |call| {
+    let _ = run(control, CALL, |call| {
         call.within(Named("block"), |block| {
             block.within(Named("run"), |run| run.check())
         })

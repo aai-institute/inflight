@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `try_run` returns the body's own `Result<R, E>`, not `Result<Outcome<R>, E>`: an interruption comes back as the error the body returned, which `Interrupting::interruption()` still finds. A caller that wrote `try_run(..)?.into_result()?` writes `try_run(..)?`; `run` and `run_fallible` return an `Outcome` as before, which the compiler now warns of when it is dropped (#91).
 - **Breaking:** `Scope::event` takes the event's level, `scope.event(Level::Debug, || ..)`, and `Listen::event` hears it, `fn event(&self, level: Level, event: &S::Event)`. A listener that takes events now says which levels, and hears none unless it does: one written for 0.7 adds `fn hears(&self, _: Level) -> bool { true }` (#91).
 - **Breaking:** `Scope::within_as` is `Scope::nest_as`: it starts a nested call, as `nest` does (#91).
 - **Breaking:** the trait `Within` is `Nests`: `impl Nests<Inner> for Outer` is what the `nest` methods ask for, while `within` stays in the scope's own vocabulary (#91).
