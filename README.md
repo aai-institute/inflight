@@ -87,6 +87,7 @@ solve done in 881.4 ms
 Each open scope the threshold reaches has a row while it runs: its name, how long it has run, and what the scope itself reports, a count against its total or an estimate against its tolerance. Nothing is summed from the scopes inside it.
 
 - `log::Log::new(sink, threshold, bars)` is a listener that writes into a `log::Sink` of your own, one `Record` per line and, with `bars`, each row's changes. A worker thread's scopes are held and written whole as they close, so parallel parts never interleave.
+- With the `tracing` feature, `log::Spans::new("mylib")` reports the call as `tracing` spans and events under that target, at their levels; pass it to a plain entry point's call, `Control::listening(&Spans::new("mylib"))`: where no subscriber keeps any of it, the call opens nothing.
 
 ## Python (`pyo3` feature)
 

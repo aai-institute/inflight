@@ -214,6 +214,7 @@ solve(&mut blocks, Control::listening(&log))?;
 
 - **Lines never interleave.** Lines from the thread that opened the call are written as they happen. A scope opened on another thread, or beside a sibling still open, is held and written whole as it closes.
 - **Rows.** With `bars`, each scope the threshold reaches has a row from its opening to its closing: the sink hears `Bar::Opened` with the scope's text, its level, its depth and the row it sits under, then `Bar::Count` and `Bar::Converging` as the scope itself reports them, and `Bar::Closed`. Nothing is summed: a scope that reports neither has a row that shows only how long it has run.
+- **`tracing`.** With the `tracing` feature, `log::Spans::new(target)` reports the call as `tracing` spans and events at their levels, its scopes' readings as span fields.
 
 ## Python
 

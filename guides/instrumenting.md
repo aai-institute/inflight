@@ -108,7 +108,7 @@ pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>)
     -> Result<f64, SolveError>
 ```
 
-A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point, with no second form that takes none.
+A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point. A plain entry point beside it that takes none passes `Control::default()`, or, with the `tracing` feature, `Control::listening(&log::Spans::new("mylib"))`, so a Rust caller sees the log through a subscriber without passing a control; with none, the call opens nothing.
 
 ## 4. Run the body inside inflight
 
