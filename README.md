@@ -37,7 +37,7 @@ pub fn solve(control: Control<'_, SolveScope>) -> Result<Solution, SolveError> {
 }
 ```
 
-An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a bar shows as the way to `tol`.
+An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a bar shows as the way to `tol`. Work that is the same for each of many items is `scope.each("blocks", blocks).named(|block, _| SolveScope::Sweep { block })`: `try_map` runs them in order, `.in_parallel(threads)` on a pool, each counted, each after a safe point.
 
 A scope ends as its closure returns: completed, interrupted, failed or unwound. `try_run` returns the closure's `Result`; an error that carries an interruption (`SolveError: Interrupting`) ends the call interrupted, any other failed. `run`, for a body whose only error is an interruption, and `run_fallible`, for one whose error is `Halt<E>`, return an `Outcome`; `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [`guides/instrumenting.md`](guides/instrumenting.md).
 
