@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Level` (`Warn`, `Info`, `Debug`, `Trace`): how fine a scope or event is. `Reports::level()` places a scope, `Info` by default; `Within::event_level` places an inner call's events in the outer vocabulary (#91).
+- `Scope::converge(tol)`, whose `Target` takes each error estimate (`estimate(e)`), and `Listen::converge(Convergence)`: how close an iterative scope is to its tolerance. Unlike progress it does not add up across scopes, and it may go back (#91).
+- `Scope::count(total, "unit")`: a scope's count of a known total, stated as it opens. Its `Work` counts: `advance(by)`, `complete()`, and `within(part, body)`, a part that is one unit. `Listen::counting(unit)` hears the unit (#91).
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built, `false` by default; `Scope::hears(level)` asks the call's listeners (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).

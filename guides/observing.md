@@ -39,6 +39,7 @@ Implement `Listen<S>`, where `S` is the algorithm's scope enum, and only the met
 | `hears(&self, level: Level) -> bool` | before an event is built: does this listener take events at `level`? | `false`, it takes none |
 | `event(&self, level: Level, event: &S::Event)` | for each event at a level it `hears` | ignores it |
 | `progress(&self, progress: Progress)` | when a scope reports progress | ignores it |
+| `converge(&self, convergence: Convergence)` | when a scope reports how close it is | ignores it |
 | `closed(&self, closed: Closed)` | once, when a scope ends | ignores it |
 | `open(&self, scope: &S) -> Opened<'_, S>` | when a scope starts, the call's root included | `Opened::Same` |
 
