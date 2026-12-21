@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
+- `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
+
 ## [0.7.3] - 2026-12-17
 
 ### Added

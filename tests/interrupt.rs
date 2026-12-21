@@ -143,3 +143,15 @@ fn checks_reach_the_call_through_unheard_scopes() {
         }
     );
 }
+
+#[test]
+fn an_interruption_reads_as_its_cause() {
+    use inflight::Interruption;
+    assert_eq!(Interruption::Signal.to_string(), "a signal");
+    assert_eq!(Interruption::Deadline.to_string(), "its deadline");
+    assert_eq!(Interruption::Requested.to_string(), "the caller");
+    assert_eq!(
+        Interruption::Rule("fill cap").to_string(),
+        "the rule fill cap"
+    );
+}
