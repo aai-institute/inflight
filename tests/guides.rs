@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use inflight::{
     hear, run, try_run, Closed, Collect, Control, Deadline, Flag, Interrupt, Interrupting,
-    Interruption, Level, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
+    Interruption, Level, Listen, Nests, Opened, Outcome, Progress, Reports, Rule, Timings,
 };
 mod common;
 use common::{Recorded, Recorder};
@@ -85,12 +85,12 @@ pub fn smooth(x: &mut [f64], control: Control<'_, SmoothScope>) -> Outcome<()> {
     })
 }
 
-impl Within<SmoothScope> for SolveScope {
+impl Nests<SmoothScope> for SolveScope {
     fn scope(inner: &SmoothScope) -> Self {
         Self::Smoothing(inner.clone())
     }
-    fn event(inner: &SmoothEvent) -> Option<SolveEvent> {
-        Some(SolveEvent::Smoothing(inner.clone()))
+    fn event(inner: &SmoothEvent) -> SolveEvent {
+        SolveEvent::Smoothing(inner.clone())
     }
 }
 

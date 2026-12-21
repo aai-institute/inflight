@@ -9,17 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Level` (`Warn`, `Info`, `Debug`, `Trace`): how fine a scope or event is. `Reports::level()` places a scope, `Info` by default; `Within::event_level` places an inner call's events in the outer vocabulary (#91).
+- `Level` (`Warn`, `Info`, `Debug`, `Trace`): how fine a scope or event is. `Reports::level()` places a scope, `Info` by default; `Nests::event_level` places an inner call's events in the outer vocabulary (#91).
 - `Scope::converge(tol)`, whose `Target` takes each error estimate (`estimate(e)`), and `Listen::converge(Convergence)`: how close an iterative scope is to its tolerance. Unlike progress it does not add up across scopes, and it may go back (#91).
 - `Scope::count(total, "unit")`: a scope's count of a known total, stated as it opens. Its `Work` counts: `advance(by)`, `complete()`, and `within(part, body)`, a part that is one unit. `Listen::counting(unit)` hears the unit (#91).
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built, `false` by default; `Scope::hears(level)` asks the call's listeners (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
+- `Scope::nest_inline(|control| ..)`: as `nest`, for an inner call that is the scope's own work. Its root opens no scope; what it counts, converges on and reports is the scope's, and the scopes inside it open there (#91).
 
 ### Changed
 
 - **Breaking:** `Scope::event` takes the event's level, `scope.event(Level::Debug, || ..)`, and `Listen::event` hears it, `fn event(&self, level: Level, event: &S::Event)`. A listener that takes events now says which levels, and hears none unless it does: one written for 0.7 adds `fn hears(&self, _: Level) -> bool { true }` (#91).
+- **Breaking:** `Scope::within_as` is `Scope::nest_as`: it starts a nested call, as `nest` does (#91).
+- **Breaking:** the trait `Within` is `Nests`: `impl Nests<Inner> for Outer` is what the `nest` methods ask for, while `within` stays in the scope's own vocabulary (#91).
+- **Breaking:** `Nests::event` returns the outer vocabulary's event, not an `Option` of one: a mapping no longer drops an inner event. `Nests::event_level` gives an inner call's events a finer level (#91).
 
 ## [0.7.3] - 2026-12-17
 

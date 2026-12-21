@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use inflight::{
-    Closed, Ended, Interrupt, Interrupting, Interruption, Level, Listen, Opened, Progress, Reports,
-    Within,
+    Closed, Ended, Interrupt, Interrupting, Interruption, Level, Listen, Nests, Opened, Progress,
+    Reports,
 };
 
 /// A scope named by its string, reporting numbered events: the vocabulary most tests need.
@@ -58,7 +58,7 @@ pub enum Message<S: Reports> {
     Closed { id: u64, closed: Closed },
 }
 
-/// Sends what a call of any vocabulary `S` reads as [`Within`] reports to its [`Recording`].
+/// Sends what a call of any vocabulary `S` reads as [`Nests`] reports to its [`Recording`].
 #[derive(Debug)]
 pub struct Recorder<S: Reports> {
     ids: Arc<AtomicU64>,
@@ -211,7 +211,7 @@ fn assemble<S: Reports>(
     record
 }
 
-impl<V: Reports, S: Within<V> + Send> Listen<V> for Recorder<S>
+impl<V: Reports, S: Nests<V> + Send> Listen<V> for Recorder<S>
 where
     S::Event: Send,
 {
@@ -238,9 +238,10 @@ where
         true
     }
     fn event(&self, _level: Level, event: &V::Event) {
-        if let Some(event) = S::event(event) {
-            self.send(Message::Event { id: self.id, event });
-        }
+        self.send(Message::Event {
+            id: self.id,
+            event: S::event(event),
+        });
     }
     fn closed(&self, closed: Closed) {
         self.send(Message::Closed {

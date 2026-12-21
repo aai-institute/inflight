@@ -188,26 +188,30 @@ The caller resumes by passing the residue back in: `iterate(residue, control)`.
 An inner algorithm takes a `Control` of *its* vocabulary. Say once how its scopes and events read in yours, then hand it the control `nest` makes:
 
 ```rust
-impl inflight::Within<SmoothScope> for SolveScope {
+impl inflight::Nests<SmoothScope> for SolveScope {
     fn scope(inner: &SmoothScope) -> Self {
         Self::Smoothing(inner.clone())
     }
-    fn event(inner: &SmoothEvent) -> Option<SolveEvent> {
-        Some(SolveEvent::Smoothing(inner.clone()))       // `None` drops a chatty event
+    fn event(inner: &SmoothEvent) -> SolveEvent {
+        SolveEvent::Smoothing(inner.clone())
     }
-    fn event_level(_inner: Level) -> Level {
-        Level::Trace                                     // its events sit below your phases
+    fn event_level(inner: Level) -> Level {
+        match inner {
+            Level::Warn => Level::Warn,                  // still something the caller should know
+            _ => Level::Trace,                           // the rest sits below your phases
+        }
     }
 }
 
 call.nest(|control| smooth(x, control).into_result())?;
 ```
 
-- The inner call's root, read through `Within`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
+- The inner call's root, read through `Nests`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
 - Each inner call through the control opens a scope of its own: two calls in one `nest` are two sibling scopes.
 - An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its `Outcome::Interrupted` and go on, or carry it out with `?`, and your call ends interrupted with that reason.
-- The `Within` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary already reads itself unchanged.
-- `scope.within_as(inner_root, |inner| ..)` does the same for a part of your own code written in another vocabulary.
+- The `Nests` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary already reads itself unchanged.
+- `scope.nest_inline(|control| ..)` runs an inner call that is your scope's own work: its root opens no scope, what it counts, converges on and reports is your scope's, and the scopes inside it open in yours.
+- `scope.nest_as(inner_root, |inner| ..)` runs a part of your own code written in another vocabulary, in a root `inner_root` inside your scope.
 
 ## 7. Choose your safe points
 

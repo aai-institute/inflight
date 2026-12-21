@@ -36,13 +36,12 @@ pub trait Reports: 'static {
     }
 }
 
-/// A vocabulary that reads another's scopes and events as its own; an event read as `None` is
-/// dropped.
-pub trait Within<I: Reports>: Reports {
+/// A vocabulary that calls in vocabulary `I` nest in: it reads their scopes and events as its own.
+pub trait Nests<I: Reports>: Reports {
     /// The inner scope as one of this vocabulary.
     fn scope(inner: &I) -> Self;
-    /// The inner event as one of this vocabulary, if it is kept.
-    fn event(inner: &I::Event) -> Option<Self::Event>;
+    /// The inner event as one of this vocabulary.
+    fn event(inner: &I::Event) -> Self::Event;
 
     /// The level an inner event reported at `inner` has in this vocabulary; unchanged unless it
     /// says.
@@ -52,15 +51,15 @@ pub trait Within<I: Reports>: Reports {
 }
 
 /// Every vocabulary reads itself unchanged.
-impl<S: Reports + Clone> Within<S> for S
+impl<S: Reports + Clone> Nests<S> for S
 where
     S::Event: Clone,
 {
     fn scope(inner: &S) -> S {
         inner.clone()
     }
-    fn event(inner: &S::Event) -> Option<S::Event> {
-        Some(inner.clone())
+    fn event(inner: &S::Event) -> S::Event {
+        inner.clone()
     }
 }
 
@@ -408,18 +407,18 @@ impl<'s, S: Reports> Scope<'s, S> {
         result
     }
 
-    /// As [`within`](Self::within), for a part named `root` in vocabulary `I` that this one reads
-    /// [`Within`]: its scopes join this tree, and its interruptions are this call's.
+    /// As [`nest`](Self::nest), for a part of your own code in vocabulary `I`: `body` runs in the
+    /// inner call's root `root`, which opens inside this scope.
     ///
     /// # Errors
     /// `body`'s error.
-    pub fn within_as<I: Reports, R, E: Interrupting>(
+    pub fn nest_as<I: Reports, R, E: Interrupting>(
         &self,
         root: I,
         body: impl FnOnce(&Scope<'_, I>) -> Result<R, E>,
     ) -> Result<R, E>
     where
-        S: Within<I>,
+        S: Nests<I>,
     {
         self.nest(|control| call(control, root, body).0)
     }
@@ -536,10 +535,27 @@ impl<'s, S: Reports> Scope<'s, S> {
         body: impl FnOnce(Control<'_, I>) -> Result<R, E>,
     ) -> Result<R, E>
     where
-        S: Within<I>,
+        S: Nests<I>,
     {
         let nest = Nest(self);
         body(Control::new(&nest, &nest))
+    }
+
+    /// As [`nest`](Self::nest), for an inner call that is this scope's own work: its root opens no
+    /// scope here. What the root counts, converges on and reports is this scope's, and the scopes
+    /// inside it open inside this one.
+    ///
+    /// # Errors
+    /// `body`'s error.
+    pub fn nest_inline<I: Reports, R, E>(
+        &self,
+        body: impl FnOnce(Control<'_, I>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        S: Nests<I>,
+    {
+        let inline = Inline(self);
+        body(Control::new(&inline, &inline))
     }
 
     fn listener(&self) -> Option<&(dyn Listen<S> + 's)> {
@@ -695,7 +711,8 @@ impl<S: Reports> std::fmt::Debug for Scope<'_, S> {
 }
 
 // An inner call's control, from `Scope::nest`: it interrupts as the outer call does, and hears the
-// inner call's scopes as twins in the outer tree.
+// inner call's scopes as twins in the outer tree. It is also how an inlined call's root reports:
+// as the outer scope, which goes on after it.
 struct Nest<'n, S: Reports>(&'n Scope<'n, S>);
 
 impl<S: Reports> Interrupt for Nest<'_, S> {
@@ -704,30 +721,9 @@ impl<S: Reports> Interrupt for Nest<'_, S> {
     }
 }
 
-impl<I: Reports, S: Within<I>> Listen<I> for Nest<'_, S> {
+impl<I: Reports, S: Nests<I>> Listen<I> for Nest<'_, S> {
     fn open(&self, inner: &I) -> Opened<'_, I> {
         join(self.0, inner)
-    }
-}
-
-// The inner scope `inner` as a scope inside `outer`, heard there if anything hears it.
-fn join<'a, I: Reports, S: Within<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Opened<'a, I> {
-    let Some(listener) = outer.listener() else {
-        return Opened::Skip;
-    };
-    let scope = Scope::new(Some(listener), &S::scope(inner), outer.call);
-    match scope.heard.is_some() {
-        true => Opened::With(Box::new(Joined(scope))),
-        false => Opened::Skip,
-    }
-}
-
-// An inner scope's twin in the outer tree, which ends as the inner one ended.
-struct Joined<'j, S: Reports>(Scope<'j, S>);
-
-impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
-    fn open(&self, inner: &I) -> Opened<'_, I> {
-        join(&self.0, inner)
     }
     fn counting(&self, unit: &'static str) {
         self.0.counting(unit);
@@ -742,9 +738,63 @@ impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
         self.0.hears(S::event_level(level))
     }
     fn event(&self, level: Level, event: &I::Event) {
-        if let Some(event) = S::event(event) {
-            self.0.event(S::event_level(level), || event);
+        self.0.event(S::event_level(level), || S::event(event));
+    }
+}
+
+// The control `Scope::nest_inline` hands its inner call: the inner root reports as the scope
+// itself, through a nest in it.
+struct Inline<'n, S: Reports>(&'n Scope<'n, S>);
+
+impl<S: Reports> Interrupt for Inline<'_, S> {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.0.latched()
+    }
+}
+
+impl<I: Reports, S: Nests<I>> Listen<I> for Inline<'_, S> {
+    fn open(&self, _root: &I) -> Opened<'_, I> {
+        match self.0.listener() {
+            Some(_) => Opened::With(Box::new(Nest(self.0))),
+            None => Opened::Skip,
         }
+    }
+}
+
+// The inner scope `inner` as a scope inside `outer`, heard there if anything hears it.
+fn join<'a, I: Reports, S: Nests<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Opened<'a, I> {
+    let Some(listener) = outer.listener() else {
+        return Opened::Skip;
+    };
+    let scope = Scope::new(Some(listener), &S::scope(inner), outer.call);
+    match scope.heard.is_some() {
+        true => Opened::With(Box::new(Joined(scope))),
+        false => Opened::Skip,
+    }
+}
+
+// An inner scope's twin in the outer tree: it reports as a nest in its twin does, and ends as the
+// inner scope ended.
+struct Joined<'j, S: Reports>(Scope<'j, S>);
+
+impl<I: Reports, S: Nests<I>> Listen<I> for Joined<'_, S> {
+    fn open(&self, inner: &I) -> Opened<'_, I> {
+        join(&self.0, inner)
+    }
+    fn counting(&self, unit: &'static str) {
+        Listen::<I>::counting(&Nest(&self.0), unit);
+    }
+    fn progress(&self, progress: Progress) {
+        Listen::<I>::progress(&Nest(&self.0), progress);
+    }
+    fn converge(&self, convergence: Convergence) {
+        Listen::<I>::converge(&Nest(&self.0), convergence);
+    }
+    fn hears(&self, level: Level) -> bool {
+        Listen::<I>::hears(&Nest(&self.0), level)
+    }
+    fn event(&self, level: Level, event: &I::Event) {
+        Nest(&self.0).event(level, event);
     }
     fn closed(&self, closed: Closed) {
         let _ = self.0.ended.set(closed.ended);

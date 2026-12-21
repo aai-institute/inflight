@@ -1,13 +1,13 @@
 //! A call nested in another's scope: its twin in the outer tree, its vocabulary mapped through
-//! `Within`, and the outer token asked at its safe points.
+//! `Nests`, and the outer token asked at its safe points.
 
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::thread;
 
 use inflight::{
-    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interruption, Level, Outcome, Reports,
-    Scope, Within,
+    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interruption, Level, Nests, Outcome,
+    Reports, Scope,
 };
 mod common;
 use common::{AsOne, CountsChecks, Failure, Message, Named, Recorder, CALL};
@@ -35,12 +35,12 @@ impl Reports for OuterScope {
     }
 }
 
-impl Within<Named> for OuterScope {
+impl Nests<Named> for OuterScope {
     fn scope(Named(name): &Named) -> Self {
         OuterScope::Inner(name)
     }
-    fn event(event: &u64) -> Option<OuterEvent> {
-        Some(OuterEvent::Inner(*event))
+    fn event(event: &u64) -> OuterEvent {
+        OuterEvent::Inner(*event)
     }
 }
 
@@ -85,6 +85,33 @@ fn a_nested_call_joins_the_outer_tree_under_its_root() {
     assert_eq!(block.events, [OuterEvent::Inner(42)]);
     assert_eq!(block.progress.map(|p| p.done), Some(1));
     assert_eq!(block.ended(), Some(Ended::Completed));
+}
+
+#[test]
+fn an_inlined_call_s_root_reports_as_the_scope_that_runs_it() {
+    let (recorder, outbox) = Recorder::<OuterScope>::new();
+    run(Control::new(&(), &recorder), OuterScope::Rung(0), |solve| {
+        solve.nest_inline(|control| {
+            run(control, INNER, |inner| {
+                inner.progress(1, Some(2));
+                inner.event(Level::Info, || 7);
+                inner.within(Named("block"), |_| Ok(()))
+            })
+            .into_result()
+        })?;
+        solve.event(Level::Info, || OuterEvent::Iteration);
+        Ok(())
+    });
+    let solve = outbox.record();
+    assert_eq!(solve.progress.map(|p| p.done), Some(1));
+    assert_eq!(
+        solve.events,
+        [OuterEvent::Inner(7), OuterEvent::Iteration],
+        "it goes on after the inner call"
+    );
+    assert_eq!(solve.ended(), Some(Ended::Completed));
+    let scopes: Vec<_> = solve.children.iter().map(|(scope, _)| scope).collect();
+    assert_eq!(scopes, [&OuterScope::Inner("block")]);
 }
 
 #[test]
@@ -484,12 +511,12 @@ impl Reports for Mid {
     }
 }
 
-impl Within<Leaf> for Mid {
+impl Nests<Leaf> for Mid {
     fn scope(_: &Leaf) -> Self {
         Mid::Leaf
     }
-    fn event(event: &u64) -> Option<u64> {
-        Some(event + 10)
+    fn event(event: &u64) -> u64 {
+        event + 10
     }
 }
 
@@ -511,15 +538,15 @@ impl Reports for Top {
     }
 }
 
-impl Within<Mid> for Top {
+impl Nests<Mid> for Top {
     fn scope(mid: &Mid) -> Self {
         match mid {
             Mid::Root => Top::Mid,
             Mid::Leaf => Top::Leaf,
         }
     }
-    fn event(event: &u64) -> Option<u64> {
-        Some(event + 100)
+    fn event(event: &u64) -> u64 {
+        event + 100
     }
 }
 
@@ -586,12 +613,12 @@ impl Reports for Counted {
     }
 }
 
-impl Within<Named> for Counted {
+impl Nests<Named> for Counted {
     fn scope(_: &Named) -> Self {
         Counted::Solve
     }
-    fn event(k: &u64) -> Option<u64> {
-        k.is_multiple_of(2).then_some(k * 10)
+    fn event(k: &u64) -> u64 {
+        k * 10
     }
 }
 
@@ -606,7 +633,7 @@ fn count_to_four(control: Control<'_, Named>) -> Outcome<u64> {
 }
 
 #[test]
-fn a_nest_maps_and_drops_events_of_a_primitive_type() {
+fn a_nest_maps_events_of_a_primitive_type() {
     let (recorder, outbox) = Recorder::<Counted>::new();
     let outcome = run(
         Control::new(&(), &recorder),
@@ -616,7 +643,10 @@ fn a_nest_maps_and_drops_events_of_a_primitive_type() {
     assert_eq!(outcome, Outcome::Completed(4));
     let phase = outbox.record();
     let (scope, solve) = &phase.children[0];
-    assert_eq!((*scope, &solve.events[..]), (Counted::Solve, &[0, 20][..]));
+    assert_eq!(
+        (*scope, &solve.events[..]),
+        (Counted::Solve, &[0, 10, 20, 30][..])
+    );
 }
 
 fn counted(solve: &Scope<'_, Named>, flag: &Flag) -> Result<u64, Interruption> {
@@ -637,7 +667,7 @@ fn a_part_in_another_vocabulary_is_one_call() {
     let outcome = run(
         Control::new(&flag, &recorder),
         Counted::Phase,
-        |call: &Scope<'_, Counted>| call.within_as(Named("solve"), |solve| counted(solve, &flag)),
+        |call: &Scope<'_, Counted>| call.nest_as(Named("solve"), |solve| counted(solve, &flag)),
     );
     assert_eq!(
         outcome,
@@ -648,7 +678,10 @@ fn a_part_in_another_vocabulary_is_one_call() {
     );
     let phase = outbox.record();
     let (scope, solve) = &phase.children[0];
-    assert_eq!((*scope, &solve.events[..]), (Counted::Solve, &[0, 20][..]));
+    assert_eq!(
+        (*scope, &solve.events[..]),
+        (Counted::Solve, &[0, 10, 20][..])
+    );
 }
 
 // One message vocabulary a library owner's sink hears every algorithm in.
@@ -662,15 +695,15 @@ impl Reports for Said {
     }
 }
 
-impl<S: Reports + Debug> Within<S> for Said
+impl<S: Reports + Debug> Nests<S> for Said
 where
     S::Event: Debug,
 {
     fn scope(scope: &S) -> Self {
         Said(format!("{scope:?}"))
     }
-    fn event(event: &S::Event) -> Option<String> {
-        Some(format!("{event:?}"))
+    fn event(event: &S::Event) -> String {
+        format!("{event:?}")
     }
 }
 
@@ -723,12 +756,12 @@ impl Reports for Sent {
     }
 }
 
-impl Within<Algo> for Sent {
+impl Nests<Algo> for Sent {
     fn scope(_: &Algo) -> Self {
         Sent
     }
-    fn event(inner: &Rc<str>) -> Option<String> {
-        Some(inner.to_string())
+    fn event(inner: &Rc<str>) -> String {
+        inner.to_string()
     }
 }
 
