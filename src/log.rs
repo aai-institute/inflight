@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 use crate::observe::{lock, Closed, Convergence, Ended, Level, Listen, Opened, Progress, Reports};
 
+#[cfg(feature = "tracing")]
+mod spans;
+#[cfg(feature = "tracing")]
+pub use spans::Spans;
+
 /// What a line of the log is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
