@@ -67,7 +67,8 @@ impl Interrupt for Flag {
 
 /// Interrupts once its instant has passed.
 ///
-/// Each check reads the clock, about 15–20 ns: give each check a microsecond of work or more (`guides/instrumenting.md`, §7).
+/// Each check reads the clock, about 15–20 ns: give each check some work (see the guide
+/// `how_to::instrument_an_algorithm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deadline(Option<Instant>);
 

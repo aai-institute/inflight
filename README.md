@@ -6,7 +6,7 @@ Primitives for numerical libraries: interrupt a running computation at the safe 
 
 ## Design
 
-- **The computation chooses its safe points.** These are places where ending leaves a well-defined state. The caller only decides *whether* to interrupt there. Interruption is cooperative: inflight never preempts a thread, so an interruption takes effect at the next safe point on each thread, and the library must return the interruption it is handed. The contract is in [`guides/instrumenting.md`](guides/instrumenting.md#7-choose-your-safe-points).
+- **The computation chooses its safe points.** These are places where ending leaves a well-defined state. The caller only decides *whether* to interrupt there. Interruption is cooperative: inflight never preempts a thread, so an interruption takes effect at the next safe point on each thread, and the library must return the interruption it is handed. The contract is in [How a call is interrupted](guides/explanation/interruption.md).
 - **Interrupting and listening are separate.** A token answers checks with `Continue` or `Break(Interruption)` and hears nothing; a listener hears what the computation reports and can never interrupt it. Neither gets write access to the computation.
 - **An interruption is told apart from a failure.** The computation's error says which of its values is an interruption (`Interrupting`), and the call then ends interrupted, not failed. `try_run` returns what the body returns, so an entry point keeps its own `Result`. A computation that can be resumed returns an `Outcome` instead, `Completed(result)` or `Interrupted { reason, residue }`, whose residue is the state to resume from. The computation's own ending (a tolerance met) stays in its own vocabulary.
 - **The control is an explicit parameter.** There is no ambient or thread-local state, so it reaches rayon workers and nested calls unchanged.
@@ -39,7 +39,7 @@ pub fn solve(control: Control<'_, SolveScope>) -> Result<Solution, SolveError> {
 
 An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a log's row shows beside `tol`.
 
-A scope ends as its closure returns: completed, interrupted, failed or unwound. `try_run` returns the closure's `Result`; an error that carries an interruption (`SolveError: Interrupting`) ends the call interrupted, any other failed. `run`, for a body whose only error is an interruption, and `run_fallible`, for one whose error is `Halt<E>`, return an `Outcome`; `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [`guides/instrumenting.md`](guides/instrumenting.md).
+A scope ends as its closure returns: completed, interrupted, failed or unwound. `try_run` returns the closure's `Result`; an error that carries an interruption (`SolveError: Interrupting`) ends the call interrupted, any other failed. `run`, for a body whose only error is an interruption, and `run_fallible`, for one whose error is `Halt<E>`, return an `Outcome`; `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [Instrument an algorithm](guides/how-to/instrument-an-algorithm.md).
 
 ## Caller side
 
@@ -63,7 +63,7 @@ Tokens implement `Interrupt`, one method, `check`. Listeners implement only the 
 - `Tally` is one progress count over a call, its own or the summed progress of the scopes it picks: a closure hears each count that moved (`on_progress`), or a UI loop polls it (`poll`). `Control::listening(&tally)` passes it with no interrupt.
 - `Rule` is a rule of your own on what the call reports, passed as both token and listener; it interrupts with `Interruption::Rule(name)`, so it can be told apart from a cancel.
 
-See [`guides/observing.md`](guides/observing.md).
+See [Interrupt a call](guides/how-to/interrupt-a-call.md) and [Listen to a call](guides/how-to/listen-to-a-call.md).
 
 ## The log
 
@@ -83,7 +83,7 @@ solve: 1 column, tol = 1e-9, maxiter = 1000
 solve done in 881.4 ms
 ```
 
-`log::Log` writes it into a `log::Sink` of your own; with the `tracing` feature, `log::Spans` reports it as `tracing` spans and events. See [the guide](guides/observing.md#the-log).
+`log::Log` writes it into a `log::Sink` of your own; with the `tracing` feature, `log::Spans` reports it as `tracing` spans and events. See [Log a call](guides/how-to/log-a-call.md).
 
 ## Python (`pyo3` feature)
 

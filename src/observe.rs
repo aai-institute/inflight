@@ -13,13 +13,15 @@ use crate::{Halt, Interrupting, Interruption, Outcome};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
-    /// A fact the caller should know but need not act on.
+    /// An event the caller should know of: a value clamped, a direction left unidentified. No scope
+    /// is a warning.
     Warn,
-    /// The problem at the start, each phase opening and closing with its time, the summary.
+    /// The call and its phases; what it was given and what it produced: the problem's size, the
+    /// method chosen, the final residual.
     Info,
-    /// The parts inside a phase.
+    /// One part of a phase, such as one block, and what that part saw.
     Debug,
-    /// The finest.
+    /// Anything finer.
     Trace,
 }
 
@@ -110,6 +112,13 @@ pub struct Closed {
 }
 
 /// Hears what an algorithm reports; it can never interrupt it. Every method has a default.
+///
+/// Several threads may call a listener at once: keep its state in atomics or behind a mutex. The
+/// events of one thread arrive in the order it reported them, those of several interleave, so an
+/// event carries what puts it in order (a block, a column).
+///
+/// A panic in a listener or a token propagates like one in the algorithm; one raised while another
+/// unwinds is swallowed, so the process does not abort.
 pub trait Listen<S: Reports>: Sync {
     /// What hears a scope that starts: the call's root, asked of the listener the caller passed,
     /// or a scope inside the one this listener hears.
@@ -134,7 +143,8 @@ pub trait Listen<S: Reports>: Sync {
     /// Something the algorithm reports, at a `level` it [`hears`](Self::hears).
     fn event(&self, _level: Level, _event: &S::Event) {}
 
-    /// The scope ended; called once, last.
+    /// The scope ended; called once for each scope heard open, last, also where the other listener
+    /// of a pair panics.
     fn closed(&self, _closed: Closed) {}
 }
 
