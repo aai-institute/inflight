@@ -1,4 +1,5 @@
 use std::ops::ControlFlow;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -44,30 +45,32 @@ pub fn interruptible_with<T: Send>(
             let _done = Done(&done, main);
             work(&flag)
         });
-        // Dropped before the scope waits on `work`, so a panic here still interrupts it; once `work` ended, no one sees it.
-        let _interrupt = Interrupting(&flag);
-        let mut raised = Ok(());
+        // What the wakes raised, or the panic of one, held until `work` ends.
+        let mut woke = Ok(Ok(()));
         loop {
             // Read before waking, so the last wake sees everything `work` reported.
             let finished = done.load(Ordering::Acquire);
-            if raised.is_ok() {
-                raised = match py.check_signals() {
+            if let Ok(Ok(())) = woke {
+                woke = match py.check_signals() {
                     Err(signal) => {
                         flag.raise(Interruption::Signal);
-                        Err(signal)
+                        Ok(Err(signal))
                     }
-                    Ok(()) => on_wake(py).inspect_err(|_| flag.raise(Interruption::Requested)),
+                    Ok(()) => catch_unwind(AssertUnwindSafe(|| on_wake(py))),
                 };
+                if !matches!(woke, Ok(Ok(()))) {
+                    flag.raise(Interruption::Requested);
+                }
             }
             if finished {
                 break;
             }
             py.detach(|| thread::park_timeout(SIGNAL_POLL));
         }
-        let result = worker
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        raised.and(result)
+        // Without the GIL, which the thread may still want as it ends.
+        let result = py.detach(|| worker.join());
+        let woke = woke.unwrap_or_else(|panic| resume_unwind(panic));
+        woke.and(result.unwrap_or_else(|panic| resume_unwind(panic)))
     })
 }
 
@@ -78,15 +81,6 @@ impl Drop for Done<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
         self.1.unpark();
-    }
-}
-
-// Interrupts the work when dropped.
-struct Interrupting<'a>(&'a Flag);
-
-impl Drop for Interrupting<'_> {
-    fn drop(&mut self) {
-        self.0.raise(Interruption::Requested);
     }
 }
 
