@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scope::count(total, "unit")`: a scope's one count, its total stated as it opens, or `None` where it is unknown; debug builds panic on a second one. Its `Work` counts: `advance(by)`, `complete()`, and `within(part, body)`, a part that is one unit. `Progress` carries the unit (#91).
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built, `false` by default; `Scope::hears(level)` asks the call's listeners (#91).
+- `log::Log`: a listener that writes a call as lines a person reads top to bottom, the library's own wording (`Display`) laid out by depth with each scope's time, into a `log::Sink`. A worker thread's scopes are held and written whole. With `bars` on, each open scope the threshold reaches has a row, which the sink hears open, change as the scope itself counts or converges, and close (#91).
+- `log::Bytes` and `log::Seconds`: a byte count and a duration as a log line words them (#91).
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
 - `Scope::nest_inline(|control| ..)`: as `nest`, for an inner call that is the scope's own work. Its root opens no scope; what it counts, converges on and reports is the scope's, and the scopes inside it open there (#91).
