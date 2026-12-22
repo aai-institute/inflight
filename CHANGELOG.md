@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
 ### Added
 
 - `Level` (`Warn`, `Info`, `Debug`, `Trace`): how fine a scope or event is. `Reports::level()` places a scope, `Info` by default; `Nests::event_level` places an inner call's events in the outer vocabulary (#91).
@@ -207,7 +209,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/aai-institute/inflight/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/aai-institute/inflight/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/aai-institute/inflight/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/aai-institute/inflight/compare/v0.7.0...v0.7.1
