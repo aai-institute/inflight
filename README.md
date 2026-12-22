@@ -90,12 +90,20 @@ solve done in 881.4 ms
 `interruptible` runs the work beside the main thread with the GIL released. The main thread checks for signals every 50 ms. If Python's signal handler raises, the work's `Flag` interrupts it at its next safe point, and the handler's exception is raised.
 
 ```rust
-let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &())))?;
+let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &())).map_err(to_py))?;
 ```
 
 `interruptible_with` also runs a hook on the main thread at every wake and once after the work ends. If the hook raises, the work is interrupted and that exception is raised.
 
-`Limits::new(timeout)?` is a token that interrupts any computation after `timeout` seconds, raising `TimeoutError`; a bad `timeout` is a `ValueError`.
+`Limits::new(timeout)?` is a token that interrupts any computation after `timeout` seconds, which converts to a `TimeoutError`; a bad `timeout` is a `ValueError`.
+
+`logged` runs a call under a signal and a `timeout`, its log going to the Python logger `mylib` at the logger's level. At `INFO` or finer it draws the rows with tqdm on a terminal or in a notebook. A logger that keeps nothing costs the call nothing. Trace lines go out at level 5, which `name_trace_level(py)`, called as your module is imported, names `TRACE`.
+
+```rust
+let outcome = inflight::logged(py, "mylib", timeout, |control| solve(control).map_err(to_py))?;
+```
+
+`logged_here` does the same on the calling thread, for work too short to be worth a thread of its own (some 25–30 µs a call): a `timeout` still interrupts it, a signal waits for its end, and so does its log.
 
 `Interruption` converts to `PyErr`: `Signal` to `KeyboardInterrupt`, `Deadline` to `TimeoutError`, `Requested` and `Rule` to `InterruptedError`.
 
