@@ -18,7 +18,7 @@ const SIGNAL_POLL: Duration = Duration::from_millis(50);
 /// The signal handler's exception, else `work`'s error.
 ///
 /// # Panics
-/// Resumes `work`'s panic.
+/// Resumes `work`'s panic; a panic in a signal handler interrupts `work` and resumes once it ends.
 pub fn interruptible<T: Send>(
     py: Python<'_>,
     work: impl FnOnce(&Flag) -> PyResult<T> + Send,
@@ -32,7 +32,7 @@ pub fn interruptible<T: Send>(
 /// The signal handler's or `on_wake`'s exception, else `work`'s error.
 ///
 /// # Panics
-/// Resumes `work`'s panic; a panic in `on_wake` interrupts `work` and resumes once it ends.
+/// Resumes `work`'s panic; a panic in `on_wake` or a signal handler interrupts `work` and resumes once it ends.
 pub fn interruptible_with<T: Send>(
     py: Python<'_>,
     mut on_wake: impl FnMut(Python<'_>) -> PyResult<()>,
@@ -51,13 +51,12 @@ pub fn interruptible_with<T: Send>(
             // Read before waking, so the last wake sees everything `work` reported.
             let finished = *done.lock();
             if let Ok(Ok(())) = woke {
-                woke = match py.check_signals() {
-                    Err(signal) => {
-                        flag.raise(Interruption::Signal);
-                        Ok(Err(signal))
-                    }
-                    Ok(()) => catch_unwind(AssertUnwindSafe(|| on_wake(py))),
-                };
+                // The signal check too: it resumes a panic that a handler raises.
+                woke = catch_unwind(AssertUnwindSafe(|| {
+                    py.check_signals()
+                        .inspect_err(|_| flag.raise(Interruption::Signal))?;
+                    on_wake(py)
+                }));
                 if !matches!(woke, Ok(Ok(()))) {
                     flag.raise(Interruption::Requested);
                 }

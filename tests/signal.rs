@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
+use pyo3::panic::PanicException;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use inflight::Interrupt;
 
@@ -108,6 +110,33 @@ fn main() {
             );
         });
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"wake's own panic"));
+
+        // So does a panic a signal handler raises, as one that calls a panicking extension does.
+        let globals = PyDict::new(py);
+        globals
+            .set_item("Panic", py.get_type::<PanicException>())
+            .expect("sets the exception");
+        py.run(
+            c"import signal, threading\n\
+              def handler(*_): raise Panic(\"handler's own panic\")\n\
+              signal.signal(signal.SIGINT, handler)\n\
+              threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,)).start()",
+            Some(&globals),
+            None,
+        )
+        .expect("installs the handler and the timer");
+        let panic = panic_of(|| {
+            let _ = inflight::interruptible(py, |control| {
+                while control.check().is_continue() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            });
+        });
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some("handler's own panic")
+        );
 
         #[cfg(unix)]
         waits_in_a_forked_child(py);
