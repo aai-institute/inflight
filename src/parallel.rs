@@ -5,9 +5,10 @@
 //! permutation, and room on a stack for tasks that run at once. Behind the `rayon` feature.
 //!
 //! A child forked after its process used rayon's global pool has none of the pool's threads, and a
-//! split would wait for them forever: there every [`Threads`] budget runs on the calling thread,
-//! with the same results. [`par_split`], [`Regions::run`] on more than one region and rayon itself
-//! still hang there.
+//! split would wait for them forever: there everything here runs on the calling thread, as on a pool
+//! of one, and only [`isolated`] starts threads. This knows of the pool from its first use through
+//! this module. A child still hangs if only rayon itself was used before the fork, if it calls rayon
+//! itself, or if it was forked on a rayon worker.
 
 mod budget;
 #[cfg(test)]

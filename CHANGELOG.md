@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A child forked after its process used rayon's global pool runs every `Threads` budget on the calling thread, with the same results. It hung at the first split, as the pool's threads are not copied (aai-institute/approx-chol#630).
+- A child forked after its process used rayon's global pool through `parallel` runs on the calling thread, as on a pool of one; `isolated` still starts its own. It hung at the first split, as the pool's threads are not copied (aai-institute/approx-chol#630).
 
 ## [0.8.0] - 2026-12-22
 

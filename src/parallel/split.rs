@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use rayon::iter::ParallelIterator;
 
-use super::Threads;
+use super::{pool, Threads};
 
 /// An ordered input cut at an index into a prefix and a suffix, as rayon's producers are.
 ///
@@ -567,7 +567,7 @@ pub fn par_split<P: Split>(input: P) -> impl ParallelIterator<Item = (usize, P)>
 fn split_at_least<P: Split>(input: P, per: usize) -> impl ParallelIterator<Item = (usize, P)> {
     rayon::iter::split((0, input), move |(start, input): (usize, P)| {
         let n = input.n_items();
-        if n / 2 < per {
+        if pool::left_behind() || n / 2 < per {
             return ((start, input), None);
         }
         let (left, right) = input.split_at(n / 2);

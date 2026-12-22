@@ -1,58 +1,79 @@
-//! Runs without the test harness, whose threads a fork would not copy. Python forks: `fork` is unsafe in Rust.
+//! Runs without the test harness, whose threads a fork would not copy.
+
+#[cfg(unix)]
+#[path = "common/forked.rs"]
+mod forked;
 
 fn main() {
     #[cfg(unix)]
-    forked::main();
+    pools::main();
 }
 
 #[cfg(unix)]
-mod forked {
+mod pools {
     use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use inflight::parallel::{isolated, Blocks, Schedule, Threads};
+    use dyn_stack::{MemBuffer, MemStack, StackReq};
+    use inflight::parallel::{isolated, par_split, Blocks, Regions, Threads};
     use pyo3::prelude::*;
+    use rayon::prelude::*;
+
+    use crate::forked::in_a_child;
 
     const COUNT: Threads = Threads::Count(NonZeroUsize::new(2).unwrap());
+
+    /// Every first use after which rayon's global pool is started.
+    const FIRST_USES: [(&str, fn()); 4] = [
+        ("tasks", || assert_eq!(Threads::All.tasks(), 2)),
+        ("par_split", || assert_eq!(split(), 100_000)),
+        ("Regions::run", || assert_eq!(regions(), 2)),
+        ("isolated", || isolated(|| ()).unwrap()),
+    ];
 
     pub fn main() {
         Python::initialize();
         Python::attach(|py| {
-            // The parent has not used the pool: a child builds its own.
-            in_a_child(py, "before", || assert_ne!(Threads::All.tasks(), 1));
-
-            assert!(rayon::current_num_threads() > 1, "needs two cores");
-            // Asking its size is enough to start it.
-            assert_ne!(Threads::All.tasks(), 1);
-            let want = [Threads::ONE, COUNT, Threads::All].map(work);
-            assert!(want.iter().all(|w| *w == want[0]));
-
-            in_a_child(py, "after", || {
-                assert_eq!([COUNT, Threads::All].map(Threads::tasks), [1, 1]);
-                for threads in [COUNT, Threads::All] {
-                    assert_eq!(work(threads), want[0], "{threads:?}");
-                }
-                // A pool the child builds has its threads.
-                let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
-                let inside = || (Threads::All.tasks(), work(Threads::All));
-                assert_eq!(pool.unwrap().install(inside), (2, want[0].clone()));
-                assert_eq!(isolated(|| work(Threads::All)).unwrap(), want[0]);
-            });
-            assert_eq!(work(Threads::All), want[0], "the parent goes on");
-            assert_ne!(Threads::All.tasks(), 1);
+            // Starts no pool, so every child below starts its own.
+            let want = work(Threads::ONE);
+            for (first, use_pool) in FIRST_USES {
+                in_a_child(py, "before any use", || {
+                    let two = rayon::ThreadPoolBuilder::new().num_threads(2);
+                    two.build_global().unwrap();
+                    use_pool();
+                    in_a_child(py, first, || without_the_pool(&want));
+                    assert_eq!(Threads::All.tasks(), 2, "the parent goes on");
+                    assert_eq!(work(Threads::All), want, "the parent goes on");
+                });
+            }
         });
         println!("fork: ok");
     }
 
-    /// One result of each kind of split.
-    fn work(threads: Threads) -> (f64, Vec<usize>, Vec<u64>, Vec<usize>, u32) {
+    fn without_the_pool(want: &Work) {
+        for threads in [COUNT, Threads::All] {
+            assert_eq!(threads.tasks(), 1);
+            assert_eq!(work(threads), *want, "{threads:?}");
+        }
+        assert_eq!((split(), regions()), (100_000, 2));
+        // Pools the child builds have their threads.
+        let inside = || (Threads::All.tasks(), work(Threads::All));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
+        assert_eq!(pool.unwrap().install(inside), (2, want.clone()));
+        assert_eq!(isolated(inside).unwrap(), (2, want.clone()));
+    }
+
+    type Work = (f64, Vec<usize>, Vec<u64>, Vec<usize>, u32);
+
+    /// One result of each kind of split under a budget.
+    fn work(threads: Threads) -> Work {
         let x: Vec<f64> = (0..100_000).map(|i| 1.0 / f64::from(i + 1)).collect();
         let sum = threads.fold_tree(
             Blocks::new(&x[..], 1000),
             |(_, x)| x.iter().sum::<f64>(),
             |l, r| l + r,
         );
-        let schedule: Schedule = threads.schedule(1);
-        let mapped = schedule.map(0..1000usize, |k, x, _| k + x);
+        let mapped = threads.schedule(1).map(0..1000usize, |k, x, _| k + x);
         let mut chunked = vec![0u64; 10_000];
         threads.for_each_chunk(&mut chunked[..], 10, |start, chunk| {
             (start as u64..).zip(chunk).for_each(|(i, x)| *x = i);
@@ -65,24 +86,20 @@ mod forked {
         (sum, mapped, chunked, items, placed[50_000])
     }
 
-    /// Runs `f` in a forked child, which a hang ends by SIGALRM.
-    fn in_a_child(py: Python<'_>, when: &str, f: impl FnOnce()) {
-        let os = py.import("os").expect("imports os");
-        let child: i32 = (os.call_method0("fork"))
-            .and_then(|pid| pid.extract())
-            .expect("forks");
-        if child == 0 {
-            let alarm = py
-                .import("signal")
-                .and_then(|signal| signal.call_method1("alarm", (10,)));
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            // Ends the child here, without the parent's exit handlers.
-            let _ = os.call_method1("_exit", (i32::from(alarm.is_err() || ran.is_err()),));
-        }
-        let (_, status): (i32, i32) = os
-            .call_method1("waitpid", (child, 0))
-            .and_then(|ended| ended.extract())
-            .expect("waits for the child");
-        assert_eq!(status, 0, "the wait status of the child forked {when}");
+    /// The items `par_split` hands out.
+    fn split() -> usize {
+        par_split(0..100_000usize).map(|(_, part)| part.len()).sum()
+    }
+
+    /// The regions that ran, of two.
+    fn regions() -> usize {
+        let region = StackReq::new::<u64>(8);
+        let mut buffer = MemBuffer::new(region.array(2));
+        let stack = MemStack::new(&mut buffer);
+        let ran = AtomicUsize::new(0);
+        Regions::fitting(stack, region, 2).run(stack, |_| {
+            ran.fetch_add(1, Relaxed);
+        });
+        ran.into_inner()
     }
 }

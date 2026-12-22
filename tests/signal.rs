@@ -13,6 +13,12 @@ use pyo3::types::PyDict;
 
 use inflight::{Interrupt, Interruption};
 
+#[cfg(unix)]
+#[path = "common/forked.rs"]
+mod forked;
+#[cfg(unix)]
+use forked::in_a_child;
+
 fn main() {
     Python::initialize();
     Python::attach(|py| {
@@ -158,29 +164,13 @@ fn waits_in_a_forked_child(py: Python<'_>) {
         None,
     )
     .expect("joins the timers");
-    let os = py.import("os").expect("imports os");
-    let child = os.call_method0("fork").expect("forks");
-    if child.extract::<i32>().expect("a pid") == 0 {
-        // A hung child dies of SIGALRM.
-        let alarm = py
-            .import("signal")
-            .and_then(|signal| signal.call_method1("alarm", (5,)));
+    in_a_child(py, "after the calls above", || {
         let waited = inflight::interruptible(py, |_| {
             std::thread::sleep(Duration::from_millis(100));
             Ok(7)
         });
-        let failed = alarm.is_err() || !matches!(waited, Ok(7));
-        if failed {
-            eprintln!("signal: in the child: alarm {alarm:?}, wait {waited:?}");
-        }
-        // Ends the child here, without the parent's exit handlers.
-        let _ = os.call_method1("_exit", (i32::from(failed),));
-    }
-    let (_, status): (i32, i32) = os
-        .call_method1("waitpid", (child, 0))
-        .and_then(|ended| ended.extract())
-        .expect("waits for the child");
-    assert_eq!(status, 0, "the forked child's wait status");
+        assert!(matches!(waited, Ok(7)), "{waited:?}");
+    });
 }
 
 /// The panic `f` ends in, without the default hook's report of it; a hang of `f` fails the test after 5 s.

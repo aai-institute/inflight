@@ -20,9 +20,9 @@ impl Threads {
     /// The calling thread alone.
     pub const ONE: Self = Self::Count(NonZeroUsize::MIN);
 
-    /// The most threads it runs at a time: no more than the current pool has, and one in a forked
-    /// child whose parent used rayon's global pool, as its threads are not copied. The calling
-    /// thread alone asks no pool, as outside one rayon would build its global pool.
+    /// The most threads it runs at a time: no more than the current pool has, and one in a
+    /// [forked child](super) without the pool's threads. The calling thread alone asks no pool, as
+    /// outside one rayon would build its global pool.
     #[must_use]
     pub fn tasks(self) -> usize {
         match self {
