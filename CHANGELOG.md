@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-22
+
 ### Fixed
 
 - A child forked after its process used rayon's global pool through `parallel` runs on the calling thread, as on a pool of one; `isolated` still starts its own. It hung at the first split, as the pool's threads are not copied (aai-institute/approx-chol#630).
@@ -213,7 +215,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/aai-institute/inflight/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/aai-institute/inflight/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/aai-institute/inflight/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/aai-institute/inflight/compare/v0.7.1...v0.7.2
