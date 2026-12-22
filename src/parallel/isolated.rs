@@ -13,7 +13,7 @@ use std::io;
 /// The pool or the thread that enters it failed to start.
 pub fn isolated<R: Send>(f: impl FnOnce() -> R + Send) -> io::Result<R> {
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads())
+        .num_threads(super::pool::threads())
         .build()
         .map_err(io::Error::other)?;
     std::thread::scope(|s| {

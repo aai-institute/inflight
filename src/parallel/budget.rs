@@ -4,6 +4,8 @@ use std::num::NonZeroUsize;
 
 use rayon::prelude::*;
 
+use super::pool;
+
 /// The threads a computation may use; no result's bits depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Threads {
@@ -18,14 +20,15 @@ impl Threads {
     /// The calling thread alone.
     pub const ONE: Self = Self::Count(NonZeroUsize::MIN);
 
-    /// The most threads it runs at a time: no more than the current pool has. The calling thread
-    /// alone asks no pool, as outside one rayon would build its global pool.
+    /// The most threads it runs at a time: no more than the current pool has, and one in a forked
+    /// child whose parent used rayon's global pool, as its threads are not copied. The calling
+    /// thread alone asks no pool, as outside one rayon would build its global pool.
     #[must_use]
     pub fn tasks(self) -> usize {
         match self {
             Self::ONE => 1,
-            Self::All => rayon::current_num_threads(),
-            Self::Count(n) => n.get().min(rayon::current_num_threads()),
+            Self::All => pool::threads(),
+            Self::Count(n) => n.get().min(pool::threads()),
         }
     }
 

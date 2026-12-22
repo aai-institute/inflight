@@ -55,6 +55,11 @@ name = "signal"
 harness = false
 required-features = ["pyo3"]
 
+[[test]]
+name = "fork"
+harness = false
+required-features = ["pyo3", "rayon"]
+
 [[bench]]
 name = "pack"
 harness = false
