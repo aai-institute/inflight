@@ -3,7 +3,61 @@
 //! depend on the thread count, and take blocks of columns from any matrix library in packs whose
 //! results do not depend on the columns they ride with.
 //!
-//! The `guide` module shows how to instrument an algorithm and how to listen to one.
+//! A library takes a [`Control`] and checks it where it can safely stop; the caller decides what
+//! may interrupt the call and what listens to it:
+//!
+//! ```
+//! use inflight::{run, Control, Deadline, Outcome, Reports};
+//! use std::time::Duration;
+//!
+//! // The library names its call, and checks at its safe points.
+//! struct Sum;
+//!
+//! impl Reports for Sum {
+//!     type Event = std::convert::Infallible;
+//!     fn name(&self) -> &'static str {
+//!         "sum"
+//!     }
+//! }
+//!
+//! fn sum(xs: &[f64], control: Control<'_, Sum>) -> Outcome<f64> {
+//!     run(control, Sum, |call| {
+//!         let mut total = 0.0;
+//!         for chunk in xs.chunks(4096) {
+//!             total += chunk.iter().sum::<f64>();
+//!             call.check()?;
+//!         }
+//!         Ok(total)
+//!     })
+//! }
+//!
+//! // The caller gives it a minute.
+//! let deadline = Deadline::after(Duration::from_secs(60));
+//! match sum(&[1.0; 10_000], Control::new(&deadline, &())) {
+//!     Outcome::Completed(total) => assert_eq!(total, 10_000.0),
+//!     Outcome::Interrupted { reason, .. } => println!("interrupted: {reason}"),
+//! }
+//! ```
+//!
+//! # Where to go
+//!
+//! - [`guide`] shows how to instrument an algorithm, listen to one, and get single tasks done, and
+//!   explains why inflight works as it does.
+//! - The items below are the reference: [`Control`] and [`Interrupt`] for interrupting, [`Scope`]
+//!   and [`Listen`] for reporting and hearing.
+//!
+//! # Features
+//!
+//! None is on by default.
+//!
+//! | Feature | Adds |
+//! |---|---|
+//! | `rayon` | `parallel`: loops, sums and grouping whose results do not depend on the thread count |
+//! | `pack` | `pack`: kernels on blocks of columns, whatever library holds them |
+//! | `faer`, `ndarray`, `nalgebra` | that library's matrices as blocks for `pack` |
+//! | `pyo3` | `interruptible`, `Limits` and `logged`, for calls from Python |
+//! | `tracing` | `log::Spans`: a call as `tracing` spans and events |
+//! | `testing` | checks that a result depends on neither the pool nor the pack, for your tests |
 
 #![deny(missing_docs)]
 

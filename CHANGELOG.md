@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
 - `Scope::nest_inline(|control| ..)`: as `nest`, for an inner call that is the scope's own work. Its root opens no scope; what it counts, converges on and reports is the scope's, and the scopes inside it open there (#91).
 - The guides are part of the API documentation, in the `guide` module, and their examples compile and run as doctests.
+- Guides to parallelising a loop and to running a kernel on packs of columns, a page on why results do not depend on the threads, and an example and a table of features on the crate's front page.
 
 ### Changed
 
