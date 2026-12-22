@@ -2,7 +2,9 @@
 
 use std::sync::Mutex;
 
-use inflight::{run, try_run, Control, Convergence, Level, Listen, Outcome, Progress};
+use inflight::{
+    run, try_run, Control, Convergence, Interruption, Level, Listen, Outcome, Progress,
+};
 mod common;
 use common::{AsOne, Failure, Named, CALL};
 
@@ -64,6 +66,59 @@ fn a_part_counts_as_one_unit_once_it_completes() {
     });
     assert_eq!(failed, Err(Failure::Bad));
     assert_eq!(heard.progress(), [(0, Some(2)), (1, Some(2))]);
+}
+
+#[test]
+fn a_part_worth_many_units_fills_as_its_own_work_goes() {
+    let heard = AsOne::default();
+    let failed = try_run(Control::listening(&heard), CALL, |call| {
+        let vertices = call.count(100, "vertices");
+        // By steps of its own, back to its share of the units: full only once it completes.
+        let block = vertices.part(10);
+        let pivots = block.count(4);
+        pivots.advance(2);
+        pivots.advance(2);
+        block.complete();
+        // By the count of a scope, here an inlined call's.
+        vertices.part(80).within(Named("block"), |block| {
+            block.nest_inline(|control| {
+                try_run(control, Named("inner"), |inner| {
+                    inner.count(2, "columns").advance(1);
+                    Ok::<_, Failure>(())
+                })
+            })
+        })?;
+        // One that fails leaves what it filled.
+        vertices.part(10).within(Named("block"), |block| {
+            block.count(2, "columns").advance(1);
+            Err::<(), _>(Failure::Bad)
+        })
+    });
+    assert_eq!(failed, Err(Failure::Bad));
+    let done: Vec<_> = (heard.progress().into_iter())
+        .filter_map(|(done, total)| (total == Some(100)).then_some(done))
+        .collect();
+    assert_eq!(done, [0, 5, 9, 10, 50, 90, 95]);
+}
+
+#[test]
+fn a_long_count_is_heard_about_a_thousand_times_and_to_its_last_unit() {
+    let lines = Lines::default();
+    let total = 1 << 20;
+    let stopped = run(Control::listening(&lines), CALL, |call| {
+        let steps = call.count(total, "steps");
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| (0..total / 4 - 1).for_each(|_| steps.advance(1)));
+            }
+        });
+        Err::<(), _>(Interruption::Requested)
+    });
+    assert_eq!(stopped.into_result(), Err::<(), _>(Interruption::Requested));
+    let heard = lines.heard();
+    let last = format!("{} of {:?} steps", total - 4, Some(total));
+    assert_eq!(heard.last(), Some(&last));
+    assert!((900..1100).contains(&heard.len()), "{}", heard.len());
 }
 
 #[test]

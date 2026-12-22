@@ -21,7 +21,7 @@ pub use controls::{Control, Deadline, Flag, Interrupt};
 pub use listeners::{Collect, Rule, Timings};
 pub use observe::{
     hear, run, run_fallible, try_run, Closed, Convergence, Ended, Level, Listen, Nests, Opened,
-    Progress, Reports, Scope, Target, Work,
+    Part, Progress, Reports, Scope, Target, Work,
 };
 #[cfg(feature = "pyo3")]
 pub use python::{

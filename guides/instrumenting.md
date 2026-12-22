@@ -144,7 +144,8 @@ Inside a scope you have these calls:
 | Call | Meaning |
 |---|---|
 | `scope.within(child, \|child\| ..)` | Run a part with its own start and end. |
-| `scope.count(total, "unit")` | This scope's count, opened at none done; `count(None, "unit")` where the total is unknown. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
+| `scope.count(total, "unit")` | This scope's count, opened at none done; `count(None, "unit")` where the total is unknown. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit; `part(k)`, a part worth `k` units. |
+| `count.part(k)` | A part worth `k` units of the count, which fills as its own work goes, so the count keeps moving inside a part that is most of the work. `within(child, \|child\| ..)` runs it as a scope, whose own count fills it, an inlined inner call's too; `count(steps)`, for a part too small for a scope, counts steps of its own. Only `complete()`, or `Ok` from `within`, fills it to the last unit. |
 | `scope.converge(tol)` | An iterative scope's convergence. The `Target` it returns takes each error estimate, `estimate(e)`. It does not add up across scopes, and may go back. |
 | `scope.info(\|\| event)`, `warn`, `debug`, `trace` | Report an event at that level. The closure runs only if someone hears the level. `scope.event(level, \|\| event)` takes a level decided at run time. |
 | `scope.hears(level)` | Whether anyone hears `level`, for work done only to report (a summary over a chunk). |
@@ -250,5 +251,5 @@ Where to put them:
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap, at its level. Callers who want less set a coarser threshold; nobody can get more than you report.
 - **Bound what a held part reports.** A log holds a part that runs on a worker thread until it closes, then writes it whole; per-iteration events at `Trace` in a part that runs long are held that long. Report a part's summary as it closes, not each of its steps, where steps are many.
-- Many short tasks: one scope for the scheduler, its count advanced a chunk at a time, and a lazy event, rather than a scope per task.
+- Many short tasks: one scope for the scheduler, its count advanced or a `part` completed per task, and a lazy event, rather than a scope per task. A long count keeps what each thread counted apart and is heard a few thousand times at most, so its threads seldom wait for each other.
 - **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind 20 microseconds of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.
