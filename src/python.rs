@@ -14,11 +14,13 @@ const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
 /// Runs `work` beside the main thread with the GIL released; an exception from a signal handler interrupts it.
 ///
+/// A signal handler must not fork and return in the child: the thread that runs `work` does not exist there, so the call never ends.
+///
 /// # Errors
 /// The signal handler's exception, else `work`'s error.
 ///
 /// # Panics
-/// Resumes `work`'s panic; a panic in a signal handler interrupts `work` and resumes once it ends.
+/// Resumes `work`'s panic; a panic in a signal handler interrupts `work` and resumes once it ends, ahead of `work`'s own.
 pub fn interruptible<T: Send>(
     py: Python<'_>,
     work: impl FnOnce(&Flag) -> PyResult<T> + Send,
@@ -26,13 +28,15 @@ pub fn interruptible<T: Send>(
     interruptible_with(py, |_| Ok(()), work)
 }
 
-/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too.
+/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too. Once a signal handler or `on_wake` raises or panics, `on_wake` runs no more.
+///
+/// Neither `on_wake` nor a signal handler may fork and return in the child: the thread that runs `work` does not exist there, so the call never ends.
 ///
 /// # Errors
 /// The signal handler's or `on_wake`'s exception, else `work`'s error.
 ///
 /// # Panics
-/// Resumes `work`'s panic; a panic in `on_wake` or a signal handler interrupts `work` and resumes once it ends.
+/// Resumes `work`'s panic; a panic in `on_wake` or a signal handler interrupts `work` and resumes once it ends, ahead of `work`'s own.
 pub fn interruptible_with<T: Send>(
     py: Python<'_>,
     mut on_wake: impl FnMut(Python<'_>) -> PyResult<()>,
@@ -52,13 +56,14 @@ pub fn interruptible_with<T: Send>(
             let finished = *done.lock();
             if let Ok(Ok(())) = woke {
                 // The signal check too: it resumes a panic that a handler raises.
+                let mut reason = Interruption::Signal;
                 woke = catch_unwind(AssertUnwindSafe(|| {
-                    py.check_signals()
-                        .inspect_err(|_| flag.raise(Interruption::Signal))?;
+                    py.check_signals()?;
+                    reason = Interruption::Requested;
                     on_wake(py)
                 }));
                 if !matches!(woke, Ok(Ok(()))) {
-                    flag.raise(Interruption::Requested);
+                    flag.raise(reason);
                 }
             }
             if finished {
