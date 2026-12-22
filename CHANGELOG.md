@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `Scope::event` takes the event's level, `scope.event(Level::Debug, || ..)`, and `Listen::event` hears it, `fn event(&self, level: Level, event: &S::Event)`. A listener that takes events now says which levels, and hears none unless it does: one written for 0.7 adds `fn hears(&self, _: Level) -> bool { true }` (#91).
 
+### Fixed
+
+- Python: `interruptible` and `interruptible_with` wait for the work's thread without the GIL. They hung where that thread needed it as it ended, for a thread-local's cleanup or after a panic in `on_wake`.
+
 ## [0.7.3] - 2026-12-17
 
 ### Added
