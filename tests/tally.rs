@@ -299,10 +299,10 @@ fn a_stated_total_never_adds_the_scopes_totals() {
     let tally = Tally::summing(counted).with_total(14);
     let _ = run(Control::listening(&tally), CALL, |call| {
         call.within(COUNTED, |first| {
-            first.count(usize::MAX, "steps").advance(1);
+            first.count(usize::MAX, "steps");
             call.within(COUNTED, |second| {
                 second.count(1, "steps").advance(2);
-                assert_eq!(tally.poll(), Some((3, Some(14))));
+                assert_eq!(tally.poll(), Some((2, Some(14))));
                 Err::<(), _>(Interruption::Requested)
             })
         })

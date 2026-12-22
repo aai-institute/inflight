@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -288,10 +288,76 @@ pub struct Scope<'s, S: Reports> {
     call: &'s Call<'s>,
     // How it ended, when known before the drop; otherwise the drop infers it.
     ended: OnceLock<Ended>,
-    // Whether its one count has opened.
-    counted: AtomicBool,
-    // Summed by `Work::advance`, so reports from several threads stay in order.
+    // The part of an outer count this scope is, which its own count fills.
+    fills: Option<&'s Part<'s, S>>,
+    // Its one count, once open.
+    counted: OnceLock<Counted>,
+    // Under a lock, so reports from several threads stay in order.
     done: Mutex<u64>,
+}
+
+// A scope's count: what it states, and each thread's units its listener has not heard, for a count
+// long enough to be heard a step at a time.
+struct Counted {
+    total: Option<u64>,
+    unit: &'static str,
+    unheard: Box<[Slot]>,
+}
+
+// One thread's units, on a cache line of its own: through one lock, 2^18 parts of 4 units on four
+// threads ran 70% slower, and on one shared counter 31%.
+#[derive(Default)]
+#[repr(align(128))]
+struct Slot(AtomicUsize);
+
+// Reports a long count makes, about.
+const REPORTS: u64 = 1 << 10;
+
+impl Counted {
+    // Unheard, a count is kept by no one: its threads share nothing.
+    fn new(total: Option<u64>, unit: &'static str, heard: bool) -> Self {
+        let threads = match step(total) {
+            _ if !heard => 0,
+            ..=1 => 0,
+            _ => thread::available_parallelism().map_or(1, usize::from),
+        };
+        Counted {
+            total,
+            unit,
+            unheard: (0..threads).map(|_| Slot::default()).collect(),
+        }
+    }
+
+    // `by` more on this thread's slot, and what is due to be heard.
+    #[inline]
+    fn due(&self, by: usize) -> usize {
+        if self.unheard.is_empty() {
+            return by;
+        }
+        let Slot(slot) = &self.unheard[thread_number() % self.unheard.len()];
+        match slot.fetch_add(by, Ordering::Relaxed) + by {
+            unheard if (unheard as u64) < step(self.total) => 0,
+            _ => slot.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    fn rest(&self) -> usize {
+        let taken = |Slot(slot): &Slot| slot.swap(0, Ordering::Relaxed);
+        self.unheard.iter().map(taken).sum()
+    }
+}
+
+// This thread's number, in the order threads first counted.
+#[inline]
+fn thread_number() -> usize {
+    static THREADS: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static NUMBER: usize = THREADS.fetch_add(1, Ordering::Relaxed));
+    NUMBER.with(|number| *number)
+}
+
+// The units a count of `total` is heard at a time.
+fn step(total: Option<u64>) -> u64 {
+    total.map_or(1, |total| total / REPORTS)
 }
 
 /// Runs `body` as one call named `root` under `control`, and returns what it returns: an error
@@ -309,7 +375,7 @@ pub fn try_run<S: Reports, R, E: Interrupting>(
         interrupt: control.interrupt(),
         latch: OnceLock::new(),
     };
-    let scope = Scope::new(Some(control.listen()), &root, &call);
+    let scope = Scope::new(Some(control.listen()), &root, &call, None);
     let result = body(&scope);
     debug_assert!(
         result.is_err() || call.latch.get().is_none(),
@@ -358,7 +424,12 @@ pub fn run<S: Reports, R>(
 
 impl<'s, S: Reports> Scope<'s, S> {
     // `scope`, heard as `parent` decides.
-    fn new(parent: Option<&'s (dyn Listen<S> + 's)>, scope: &S, call: &'s Call<'s>) -> Self {
+    fn new(
+        parent: Option<&'s (dyn Listen<S> + 's)>,
+        scope: &S,
+        call: &'s Call<'s>,
+        fills: Option<&'s Part<'s, S>>,
+    ) -> Self {
         let heard = parent.and_then(|parent| {
             // Before anything hears it open: a name that panics leaves nothing to close.
             let name = scope.name();
@@ -377,7 +448,8 @@ impl<'s, S: Reports> Scope<'s, S> {
             heard,
             call,
             ended: OnceLock::new(),
-            counted: AtomicBool::new(false),
+            fills,
+            counted: OnceLock::new(),
             done: Mutex::new(0),
         }
     }
@@ -391,7 +463,7 @@ impl<'s, S: Reports> Scope<'s, S> {
         scope: S,
         body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
     ) -> Result<R, E> {
-        let child = Scope::new(self.listener(), &scope, self.call);
+        let child = Scope::new(self.listener(), &scope, self.call, None);
         let result = body(&child);
         child.close(&result);
         result
@@ -420,37 +492,57 @@ impl<'s, S: Reports> Scope<'s, S> {
     /// [`within`](Self::within). Debug builds panic on a second count, an inlined call's
     /// ([`nest_inline`](Self::nest_inline)) included where something hears it.
     pub fn count(&self, total: impl Into<Option<usize>>, unit: &'static str) -> Work<'_, S> {
-        self.counts(unit);
         let total = total.into().map(|total| total as u64);
+        self.counts(Counted::new(total, unit, self.reports()));
         self.report(|_| 0, total, unit);
         Work {
             scope: self,
-            total,
-            unit,
+            part: None,
         }
     }
 
     // Its one count, its own or an inlined root's.
-    fn counts(&self, unit: &'static str) {
+    fn counts(&self, counted: Counted) {
+        let unit = counted.unit;
+        let first = self.counted.set(counted).is_ok();
         debug_assert!(
-            !self.counted.swap(true, Ordering::Relaxed),
+            first,
             "a scope has one count, and this one already counts: count {unit} in a part of its own"
         );
     }
 
-    // Under the lock, so reports reach the listener in the order they were counted. Unheard, a
-    // count is kept by no one: its threads share no lock.
+    // Reports the units `due` finds of its count.
+    fn advance(&self, due: impl FnOnce(&Counted) -> usize) {
+        if let Some(counted) = self.counted.get() {
+            match due(counted) as u64 {
+                0 => {}
+                due => self.report(|done| done + due, counted.total, counted.unit),
+            }
+        }
+    }
+
+    // Whether anything takes its count.
+    fn reports(&self) -> bool {
+        self.heard.is_some() || self.fills.is_some()
+    }
+
+    // Under the lock, so reports reach the listener in the order they were counted.
     fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>, unit: &'static str) {
-        let Some(listener) = self.listener() else {
+        if !self.reports() {
             return;
-        };
+        }
         let mut done = lock(&self.done);
         *done = next(*done);
-        listener.progress(Progress {
-            done: *done,
-            total,
-            unit,
-        });
+        if let Some(listener) = self.listener() {
+            listener.progress(Progress {
+                done: *done,
+                total,
+                unit,
+            });
+        }
+        if let (Some(part), Some(total)) = (self.fills, total) {
+            part.fill(*done, total);
+        }
     }
 
     /// This scope's convergence to `tol`, for an iterative scope whose work is not a count of
@@ -585,24 +677,38 @@ impl<'s, S: Reports> Scope<'s, S> {
     }
 }
 
-/// A scope's count, from [`Scope::count`]. It reports from any thread, in order.
+/// A scope's count, from [`Scope::count`], or a part's steps, from [`Part::count`]. It counts from
+/// any thread. Its listener hears it in order: each report of a short count, a few thousand at most
+/// of a long one, and all that was counted as the scope ends.
 pub struct Work<'w, S: Reports> {
     scope: &'w Scope<'w, S>,
-    total: Option<u64>,
-    unit: &'static str,
+    // The part whose steps it counts, if not the scope's own units.
+    part: Option<&'w Part<'w, S>>,
 }
 
 impl<'w, S: Reports> Work<'w, S> {
     /// `by` more units done.
+    #[inline]
     pub fn advance(&self, by: usize) {
-        let next = |done| done + by as u64;
-        self.scope.report(next, self.total, self.unit);
+        match self.part {
+            _ if !self.scope.reports() => {}
+            None => self.scope.advance(|counted| counted.due(by)),
+            Some(part) => {
+                let done = part.steps.fetch_add(by, Ordering::Relaxed) + by;
+                part.fill(done as u64, part.total.load(Ordering::Relaxed) as u64);
+            }
+        }
     }
 
     /// Every unit done: the total, whatever was counted so far.
     pub fn complete(&self) {
-        let next = |done| self.total.unwrap_or(done);
-        self.scope.report(next, self.total, self.unit);
+        if let Some(part) = self.part {
+            part.complete();
+        } else if let Some(counted) = self.scope.counted.get() {
+            let rest = counted.rest() as u64;
+            let next = |done| counted.total.unwrap_or_else(|| done + rest);
+            self.scope.report(next, counted.total, counted.unit);
+        }
     }
 
     /// Runs `body` as the part `scope` that is one unit, counted once it returns `Ok`.
@@ -614,9 +720,105 @@ impl<'w, S: Reports> Work<'w, S> {
         scope: S,
         body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
     ) -> Result<R, E> {
-        let done = self.scope.within(scope, body)?;
-        self.advance(1);
-        Ok(done)
+        self.part(1).within(scope, body)
+    }
+
+    /// A part of the work that is `units` of this count, and moves it while it runs: so a count
+    /// keeps moving inside one part that is most of the work.
+    #[inline]
+    pub fn part(&self, units: usize) -> Part<'w, S> {
+        Part {
+            whole: *self,
+            units,
+            filled: AtomicUsize::new(0),
+            steps: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Part of a count, worth some of its units, from [`Work::part`]. It fills as its own work goes,
+/// halfway through at half its units, whatever that work is counted in: a scope's count, run in
+/// [`within`](Self::within), or steps of a part too small for a scope, from [`count`](Self::count).
+/// It is full only once it completes; one that fails leaves what it filled.
+#[must_use = "a part counts nothing until it runs or completes"]
+pub struct Part<'p, S: Reports> {
+    whole: Work<'p, S>,
+    units: usize,
+    filled: AtomicUsize,
+    // Of its own, when it counts them.
+    steps: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl<S: Reports> Part<'_, S> {
+    /// Runs `body` as the scope `scope`, whose count fills the part, and completes it once `body`
+    /// returns `Ok`.
+    ///
+    /// # Errors
+    /// `body`'s error.
+    pub fn within<R, E: Interrupting>(
+        &self,
+        scope: S,
+        body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let outer = self.whole.scope;
+        // A single unit fills only as it completes.
+        let fills = (self.units > 1 && outer.reports()).then_some(self);
+        let child = Scope::new(outer.listener(), &scope, outer.call, fills);
+        let result = body(&child);
+        child.close(&result);
+        if result.is_ok() {
+            self.complete();
+        }
+        result
+    }
+
+    /// The part's own `total` steps, which fill it. Debug builds panic on a second count.
+    pub fn count(&self, total: usize) -> Work<'_, S> {
+        let before = self.total.swap(total, Ordering::Relaxed);
+        debug_assert_eq!(
+            before, 0,
+            "a part has one count, and this one already counts"
+        );
+        Work {
+            scope: self.whole.scope,
+            part: Some(self),
+        }
+    }
+
+    /// All its units done.
+    #[inline]
+    pub fn complete(&self) {
+        self.fill_to(self.units);
+    }
+
+    // `done` of its own `total` done: that share of its units, the last kept for its completion.
+    fn fill(&self, done: u64, total: u64) {
+        let share = (self.units as u128 * u128::from(done)).checked_div(u128::from(total));
+        let most = self.units.saturating_sub(1);
+        self.fill_to(share.map_or(0, |share| share.min(most as u128) as usize));
+    }
+
+    // Never back: threads may bring their shares out of order.
+    #[inline]
+    fn fill_to(&self, units: usize) {
+        if !self.whole.scope.reports() {
+            return;
+        }
+        let before = self.filled.fetch_max(units, Ordering::Relaxed);
+        if units > before {
+            self.whole.advance(units - before);
+        }
+    }
+}
+
+impl<S: Reports> std::fmt::Debug for Part<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Part")
+            .field("units", &self.units)
+            .field("filled", &self.filled)
+            .finish_non_exhaustive()
     }
 }
 
@@ -630,9 +832,7 @@ impl<S: Reports> Copy for Work<'_, S> {}
 
 impl<S: Reports> std::fmt::Debug for Work<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Work")
-            .field("total", &self.total)
-            .finish_non_exhaustive()
+        f.debug_struct("Work").finish_non_exhaustive()
     }
 }
 
@@ -671,27 +871,29 @@ impl<S: Reports> std::fmt::Debug for Target<'_, S> {
 
 impl<S: Reports> Drop for Scope<'_, S> {
     fn drop(&mut self) {
-        let Some(heard) = &self.heard else {
-            return;
-        };
-        let ended = match (self.ended.get(), thread::panicking(), self.call.latch.get()) {
-            (Some(&ended), _, _) => ended,
-            (None, true, _) => Ended::Unwound,
-            (None, false, Some(&reason)) => Ended::Interrupted(reason),
-            (None, false, None) => Ended::Failed,
-        };
-        let closed = Closed {
-            name: heard.name,
-            ended,
-            elapsed: heard.opened.elapsed(),
-        };
-        let listener = heard.listener.get();
+        let unwinding = thread::panicking();
+        // What its threads counted and no report has carried.
+        let flushed = panic::catch_unwind(AssertUnwindSafe(|| self.advance(Counted::rest)));
+        // Taken, so a listener that panics as it drops does so in here.
+        let closed = panic::catch_unwind(AssertUnwindSafe(|| {
+            let Some(heard) = self.heard.take() else {
+                return;
+            };
+            let ended = match (self.ended.get(), unwinding, self.call.latch.get()) {
+                (Some(&ended), _, _) => ended,
+                (None, true, _) => Ended::Unwound,
+                (None, false, Some(&reason)) => Ended::Interrupted(reason),
+                (None, false, None) => Ended::Failed,
+            };
+            heard.listener.get().closed(Closed {
+                name: heard.name,
+                ended,
+                elapsed: heard.opened.elapsed(),
+            });
+        }));
         // A second panic out of a drop while unwinding aborts; the first is already on its way.
-        match thread::panicking() {
-            true => drop(panic::catch_unwind(AssertUnwindSafe(|| {
-                listener.closed(closed);
-            }))),
-            false => listener.closed(closed),
+        if let (Err(panic), false) = (flushed.and(closed), unwinding) {
+            panic::resume_unwind(panic);
         }
     }
 }
@@ -731,14 +933,14 @@ impl<S: Reports, const ROOT: bool> Interrupt for Nest<'_, S, ROOT> {
 
 impl<I: Reports, S: Nests<I>, const ROOT: bool> Listen<I> for Nest<'_, S, ROOT> {
     fn open(&self, inner: &I) -> Opened<'_, I> {
-        match ROOT && self.scope.heard.is_some() {
+        match ROOT && self.scope.reports() {
             true => Opened::With(Box::new(Nest::<S>::new(self.scope))),
             false => join(self.scope, inner),
         }
     }
     fn progress(&self, Progress { done, total, unit }: Progress) {
         if !self.counts.swap(true, Ordering::Relaxed) {
-            self.scope.counts(unit);
+            self.scope.counts(Counted::new(total, unit, false));
         }
         self.scope.report(|_| done, total, unit);
     }
@@ -758,7 +960,7 @@ fn join<'a, I: Reports, S: Nests<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Open
     let Some(listener) = outer.listener() else {
         return Opened::Skip;
     };
-    let scope = Scope::new(Some(listener), &S::scope(inner), outer.call);
+    let scope = Scope::new(Some(listener), &S::scope(inner), outer.call, None);
     match scope.heard.is_some() {
         true => Opened::With(Box::new(Joined(scope))),
         false => Opened::Skip,

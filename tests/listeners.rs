@@ -256,6 +256,49 @@ fn a_progress_panic_keeps_the_count() {
     assert_eq!(counts.0.load(Ordering::Relaxed), 3);
 }
 
+// Panics as it hears a count's rest, and as it drops; counts its closes.
+struct PanicsAtTheEnd<'a>(&'a AtomicU64);
+
+impl Listen<Named> for PanicsAtTheEnd<'_> {
+    fn open(&self, _: &Named) -> Opened<'_, Named> {
+        Opened::With(Box::new(PanicsAtTheEnd(self.0)))
+    }
+    fn progress(&self, progress: Progress) {
+        assert_eq!(progress.done, 0, "listener bug in the last report");
+    }
+    fn closed(&self, _: Closed) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for PanicsAtTheEnd<'_> {
+    fn drop(&mut self) {
+        assert_eq!(self.0.load(Ordering::Relaxed), 0, "listener bug in drop");
+    }
+}
+
+#[test]
+fn a_listener_that_panics_at_a_scope_s_end_hears_it_close_and_aborts_nothing() {
+    let closes = AtomicU64::new(0);
+    let listener = std::mem::ManuallyDrop::new(PanicsAtTheEnd(&closes));
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        run(
+            Control::listening(&*listener),
+            CALL,
+            |call| -> Result<(), _> {
+                // Long enough that its last units are heard as the scope ends.
+                call.count(1 << 20, "steps").advance(1);
+                panic!("the algorithm's")
+            },
+        )
+    }));
+    assert_eq!(
+        *caught.unwrap_err().downcast::<&str>().unwrap(),
+        "the algorithm's"
+    );
+    assert_eq!(closes.load(Ordering::Relaxed), 1);
+}
+
 // Counts its closes, and panics on the first that completed.
 #[derive(Default)]
 struct PanicsOnClose(AtomicU64);
