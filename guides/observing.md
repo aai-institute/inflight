@@ -217,7 +217,7 @@ solve(&mut blocks, Control::listening(&log))?;
 
 ## Python
 
-`interruptible(py, |signal| ..)` hands the work a `Flag` that a signal raises: pass it as a token. `Limits::new(timeout)` is a token that interrupts after `timeout` seconds. See the README.
+`interruptible(py, |signal| ..)` hands the work a `Flag` that a signal raises: pass it as a token. `logged(py, logger, timeout, work)` adds a timeout and the log, handed to a Python logger, its rows drawn by tqdm on a console. See the README.
 
 ## Rules that hold
 
