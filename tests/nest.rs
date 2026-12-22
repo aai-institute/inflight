@@ -1,13 +1,16 @@
 //! A call nested in another's scope: its twin in the outer tree, its vocabulary mapped through
-//! `Within`, and the outer token asked at its safe points.
+//! `Nests`, and the outer token asked at its safe points.
 
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::thread;
 
+use rstest::rstest;
+
 use inflight::{
-    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interruption, Level, Outcome, Reports,
-    Scope, Within,
+    run, run_fallible, try_run, Control, Convergence, Ended, Flag, Halt, Interruption, Level,
+    Listen, Nests, Outcome, Reports, Scope,
 };
 mod common;
 use common::{AsOne, CountsChecks, Failure, Message, Named, Recorder, CALL};
@@ -35,12 +38,12 @@ impl Reports for OuterScope {
     }
 }
 
-impl Within<Named> for OuterScope {
+impl Nests<Named> for OuterScope {
     fn scope(Named(name): &Named) -> Self {
         OuterScope::Inner(name)
     }
-    fn event(event: &u64) -> Option<OuterEvent> {
-        Some(OuterEvent::Inner(*event))
+    fn event(event: &u64) -> OuterEvent {
+        OuterEvent::Inner(*event)
     }
 }
 
@@ -50,15 +53,15 @@ const INNER: Named = Named("inner");
 #[test]
 fn a_nested_call_joins_the_outer_tree_under_its_root() {
     let (recorder, outbox) = Recorder::<OuterScope>::new();
-    run(Control::new(&(), &recorder), OUTER, |call| {
+    let _ = run(Control::new(&(), &recorder), OUTER, |call| {
         call.within(OuterScope::Rung(1), |rung| {
             rung.event(Level::Info, || OuterEvent::Iteration);
             let inner = rung.nest(|control| {
                 Ok::<_, Interruption>(run(control, INNER, |inner| {
-                    inner.progress(1, Some(2));
+                    inner.count(2, "blocks").advance(1);
                     inner.within(Named("block"), |block| {
                         block.event(Level::Info, || 42);
-                        block.progress(1, Some(1));
+                        block.count(1, "steps").complete();
                         Ok(())
                     })
                 }))
@@ -88,9 +91,85 @@ fn a_nested_call_joins_the_outer_tree_under_its_root() {
 }
 
 #[test]
+fn an_inlined_call_s_root_reports_as_the_scope_that_runs_it() {
+    let (recorder, outbox) = Recorder::<OuterScope>::new();
+    let _ = run(Control::new(&(), &recorder), OuterScope::Rung(0), |solve| {
+        solve.nest_inline(|control| {
+            run(control, INNER, |inner| {
+                inner.count(2, "blocks").advance(1);
+                inner.event(Level::Info, || 7);
+                inner.within(Named("block"), |_| Ok(()))
+            })
+            .into_result()
+        })?;
+        solve.event(Level::Info, || OuterEvent::Iteration);
+        Ok(())
+    });
+    let solve = outbox.record();
+    assert_eq!(solve.progress.map(|p| p.done), Some(1));
+    assert_eq!(
+        solve.events,
+        [OuterEvent::Inner(7), OuterEvent::Iteration],
+        "it goes on after the inner call"
+    );
+    assert_eq!(solve.ended(), Some(Ended::Completed));
+    let scopes: Vec<_> = solve.children.iter().map(|(scope, _)| scope).collect();
+    assert_eq!(scopes, [&OuterScope::Inner("block")]);
+}
+
+#[test]
+fn an_inlined_call_is_interrupted_with_its_caller_and_converges_as_its_scope() {
+    #[derive(Default)]
+    struct Estimates(Mutex<Vec<f64>>);
+    impl Listen<OuterScope> for Estimates {
+        fn converge(&self, convergence: Convergence) {
+            self.0.lock().unwrap().push(convergence.estimate);
+        }
+    }
+    let (flag, estimates) = (Flag::new(), Estimates::default());
+    let outcome = run(Control::new(&flag, &estimates), OUTER, |solve| {
+        solve.nest_inline(|control| {
+            run(control, INNER, |inner| {
+                inner.converge(1e-8).estimate(0.5);
+                flag.raise(Interruption::Requested);
+                inner.check()
+            })
+            .into_result()
+        })
+    });
+    assert_eq!(outcome.into_result(), Err(Interruption::Requested));
+    assert_eq!(*estimates.0.lock().unwrap(), [0.5]);
+}
+
+// An inlined root's steps would overwrite the scope's count, or an earlier inlined root's.
+#[rstest]
+#[case::the_scope_s(false)]
+#[case::an_inlined_root_s(true)]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "count steps in a part of its own")]
+fn an_inlined_root_s_count_beside_another_is_caught_in_debug_builds(#[case] inlined: bool) {
+    let (recorder, _outbox) = Recorder::<OuterScope>::new();
+    let _ = run(Control::new(&(), &recorder), OUTER, |solve| {
+        let count = |total, unit| {
+            solve.nest_inline(|control| {
+                try_run(control, INNER, |inner| {
+                    inner.count(total, unit).advance(1);
+                    Ok::<_, Interruption>(())
+                })
+            })
+        };
+        match inlined {
+            true => count(2, "columns")?,
+            false => solve.count(2, "columns").advance(1),
+        }
+        count(100, "steps")
+    });
+}
+
+#[test]
 fn one_scope_can_nest_two_inner_calls() {
     let (recorder, outbox) = Recorder::<OuterScope>::new();
-    run(Control::new(&(), &recorder), OUTER, |call| {
+    let _ = run(Control::new(&(), &recorder), OUTER, |call| {
         for name in ["reduce", "factor"] {
             call.nest(|control| run(control, Named(name), |_| Ok(())).into_result())?;
         }
@@ -111,7 +190,7 @@ fn one_scope_can_nest_two_inner_calls() {
 #[test]
 fn parallel_scopes_each_nest_their_own_inner_call() {
     let (recorder, outbox) = Recorder::<OuterScope>::new();
-    run(Control::new(&(), &recorder), OUTER, |call| {
+    let _ = run(Control::new(&(), &recorder), OUTER, |call| {
         thread::scope(|threads| {
             for k in 0..4u32 {
                 threads.spawn(move || {
@@ -148,17 +227,18 @@ fn parallel_scopes_each_nest_their_own_inner_call() {
 fn a_nested_roots_progress_is_its_twins_and_leaves_the_outer_count_alone() {
     let tally = AsOne::default();
     let (recorder, outbox) = Recorder::<OuterScope>::new();
-    run(Control::new(&(), &(&tally, &recorder)), OUTER, |call| {
+    let _ = run(Control::new(&(), &(&tally, &recorder)), OUTER, |call| {
         call.within(OuterScope::Rung(1), |rung| {
+            let calls = rung.count(2, "calls");
             for _ in 0..2 {
                 rung.nest(|control| {
                     run(control, INNER, |inner| {
-                        inner.advance(500, Some(1000));
+                        inner.count(1000, "steps").advance(500);
                         Ok(())
                     })
                     .into_result()
                 })?;
-                rung.advance(1, Some(2));
+                calls.advance(1);
             }
             Ok::<_, Interruption>(())
         })
@@ -166,8 +246,11 @@ fn a_nested_roots_progress_is_its_twins_and_leaves_the_outer_count_alone() {
     assert_eq!(
         tally.progress(),
         [
+            (0, Some(2)),
+            (0, Some(1000)),
             (500, Some(1000)),
             (1, Some(2)),
+            (0, Some(1000)),
             (500, Some(1000)),
             (2, Some(2))
         ],
@@ -286,7 +369,11 @@ fn an_inner_interruption_carried_out_ends_the_call_alike_under_every_runner() {
     let outcome = try_run(Control::new(&(), &recorder), OUTER, |call| {
         inner_own::<Failure>(call, &own)
     });
-    assert_eq!(outcome, Ok(interrupted.clone()), "try_run");
+    assert_eq!(
+        outcome,
+        Err(Failure::Interrupted(Interruption::Signal)),
+        "try_run"
+    );
     let tried = outbox.record();
     let (recorder, outbox) = Recorder::<OuterScope>::new();
     let outcome = run(Control::new(&(), &recorder), OUTER, |call| {
@@ -318,7 +405,7 @@ fn an_inner_interruption_carried_out_ends_the_call_alike_under_every_runner() {
 #[test]
 fn a_nested_safe_point_asks_the_outer_token_once() {
     let checks = CountsChecks::default();
-    run(Control::new(&checks, &()), OUTER, |call| {
+    let _ = run(Control::new(&checks, &()), OUTER, |call| {
         let _ = call.nest(|control| {
             run(control, INNER, |inner| {
                 inner.within(Named("block"), |block| {
@@ -335,7 +422,7 @@ fn a_nested_safe_point_asks_the_outer_token_once() {
 #[test]
 fn parallel_inner_safe_points_ask_the_outer_token_once_each() {
     let checks = CountsChecks::default();
-    run(Control::new(&checks, &()), OUTER, |call| {
+    let _ = run(Control::new(&checks, &()), OUTER, |call| {
         let _ = call.nest(|control| {
             run(control, INNER, |inner: &Scope<'_, Named>| {
                 thread::scope(|threads| {
@@ -362,7 +449,7 @@ fn inner_work(control: Control<'_, Named>, name: &'static str) -> Outcome<()> {
 #[test]
 fn a_let_bound_nest_closes_before_its_sibling_opens() {
     let (recorder, outbox) = Recorder::<OuterScope>::new();
-    run(Control::new(&(), &recorder), OUTER, |call| {
+    let _ = run(Control::new(&(), &recorder), OUTER, |call| {
         let _ = call.nest(|reducing| inner_work(reducing, "reducing").into_result());
         call.within(OuterScope::Rung(1), |_| Ok::<_, Interruption>(()))
     });
@@ -405,9 +492,9 @@ fn a_reused_nest_opens_a_twin_per_inner_call_each_ending_as_it_ended() {
 }
 
 // A library entry point with a fast path that never starts a call.
-fn solve_unless_empty(control: Control<'_, Named>, n: usize) -> Result<Outcome<()>, Interruption> {
+fn solve_unless_empty(control: Control<'_, Named>, n: usize) -> Result<(), Interruption> {
     if n == 0 {
-        return Ok(Outcome::Completed(()));
+        return Ok(());
     }
     try_run(control, INNER, |call| {
         call.check()?;
@@ -484,12 +571,12 @@ impl Reports for Mid {
     }
 }
 
-impl Within<Leaf> for Mid {
+impl Nests<Leaf> for Mid {
     fn scope(_: &Leaf) -> Self {
         Mid::Leaf
     }
-    fn event(event: &u64) -> Option<u64> {
-        Some(event + 10)
+    fn event(event: &u64) -> u64 {
+        event + 10
     }
 }
 
@@ -511,15 +598,15 @@ impl Reports for Top {
     }
 }
 
-impl Within<Mid> for Top {
+impl Nests<Mid> for Top {
     fn scope(mid: &Mid) -> Self {
         match mid {
             Mid::Root => Top::Mid,
             Mid::Leaf => Top::Leaf,
         }
     }
-    fn event(event: &u64) -> Option<u64> {
-        Some(event + 100)
+    fn event(event: &u64) -> u64 {
+        event + 100
     }
 }
 
@@ -586,12 +673,12 @@ impl Reports for Counted {
     }
 }
 
-impl Within<Named> for Counted {
+impl Nests<Named> for Counted {
     fn scope(_: &Named) -> Self {
         Counted::Solve
     }
-    fn event(k: &u64) -> Option<u64> {
-        k.is_multiple_of(2).then_some(k * 10)
+    fn event(k: &u64) -> u64 {
+        k * 10
     }
 }
 
@@ -606,7 +693,7 @@ fn count_to_four(control: Control<'_, Named>) -> Outcome<u64> {
 }
 
 #[test]
-fn a_nest_maps_and_drops_events_of_a_primitive_type() {
+fn a_nest_maps_events_of_a_primitive_type() {
     let (recorder, outbox) = Recorder::<Counted>::new();
     let outcome = run(
         Control::new(&(), &recorder),
@@ -616,7 +703,10 @@ fn a_nest_maps_and_drops_events_of_a_primitive_type() {
     assert_eq!(outcome, Outcome::Completed(4));
     let phase = outbox.record();
     let (scope, solve) = &phase.children[0];
-    assert_eq!((*scope, &solve.events[..]), (Counted::Solve, &[0, 20][..]));
+    assert_eq!(
+        (*scope, &solve.events[..]),
+        (Counted::Solve, &[0, 10, 20, 30][..])
+    );
 }
 
 fn counted(solve: &Scope<'_, Named>, flag: &Flag) -> Result<u64, Interruption> {
@@ -637,7 +727,7 @@ fn a_part_in_another_vocabulary_is_one_call() {
     let outcome = run(
         Control::new(&flag, &recorder),
         Counted::Phase,
-        |call: &Scope<'_, Counted>| call.within_as(Named("solve"), |solve| counted(solve, &flag)),
+        |call: &Scope<'_, Counted>| call.nest_as(Named("solve"), |solve| counted(solve, &flag)),
     );
     assert_eq!(
         outcome,
@@ -648,7 +738,10 @@ fn a_part_in_another_vocabulary_is_one_call() {
     );
     let phase = outbox.record();
     let (scope, solve) = &phase.children[0];
-    assert_eq!((*scope, &solve.events[..]), (Counted::Solve, &[0, 20][..]));
+    assert_eq!(
+        (*scope, &solve.events[..]),
+        (Counted::Solve, &[0, 10, 20][..])
+    );
 }
 
 // One message vocabulary a library owner's sink hears every algorithm in.
@@ -662,15 +755,15 @@ impl Reports for Said {
     }
 }
 
-impl<S: Reports + Debug> Within<S> for Said
+impl<S: Reports + Debug> Nests<S> for Said
 where
     S::Event: Debug,
 {
     fn scope(scope: &S) -> Self {
         Said(format!("{scope:?}"))
     }
-    fn event(event: &S::Event) -> Option<String> {
-        Some(format!("{event:?}"))
+    fn event(event: &S::Event) -> String {
+        format!("{event:?}")
     }
 }
 
@@ -723,19 +816,19 @@ impl Reports for Sent {
     }
 }
 
-impl Within<Algo> for Sent {
+impl Nests<Algo> for Sent {
     fn scope(_: &Algo) -> Self {
         Sent
     }
-    fn event(inner: &Rc<str>) -> Option<String> {
-        Some(inner.to_string())
+    fn event(inner: &Rc<str>) -> String {
+        inner.to_string()
     }
 }
 
 #[test]
 fn a_non_send_vocabulary_forwards_through_an_owned_one() {
     let (recorder, outbox) = Recorder::<Sent>::new();
-    run(Control::new(&(), &recorder), Algo, |call| {
+    let _ = run(Control::new(&(), &recorder), Algo, |call| {
         call.within(Algo, |part| {
             part.event(Level::Info, || Rc::from("x"));
             Ok::<_, Interruption>(())

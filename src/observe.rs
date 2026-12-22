@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ pub enum Level {
     Info,
     /// The parts inside a phase.
     Debug,
-    /// Per iteration.
+    /// The finest.
     Trace,
 }
 
@@ -36,13 +37,12 @@ pub trait Reports: 'static {
     }
 }
 
-/// A vocabulary that reads another's scopes and events as its own; an event read as `None` is
-/// dropped.
-pub trait Within<I: Reports>: Reports {
+/// A vocabulary that calls in vocabulary `I` nest in: it reads their scopes and events as its own.
+pub trait Nests<I: Reports>: Reports {
     /// The inner scope as one of this vocabulary.
     fn scope(inner: &I) -> Self;
-    /// The inner event as one of this vocabulary, if it is kept.
-    fn event(inner: &I::Event) -> Option<Self::Event>;
+    /// The inner event as one of this vocabulary.
+    fn event(inner: &I::Event) -> Self::Event;
 
     /// The level an inner event reported at `inner` has in this vocabulary; unchanged unless it
     /// says.
@@ -52,15 +52,15 @@ pub trait Within<I: Reports>: Reports {
 }
 
 /// Every vocabulary reads itself unchanged.
-impl<S: Reports + Clone> Within<S> for S
+impl<S: Reports + Clone> Nests<S> for S
 where
     S::Event: Clone,
 {
     fn scope(inner: &S) -> S {
         inner.clone()
     }
-    fn event(inner: &S::Event) -> Option<S::Event> {
-        Some(inner.clone())
+    fn event(inner: &S::Event) -> S::Event {
+        inner.clone()
     }
 }
 
@@ -71,6 +71,8 @@ pub struct Progress {
     pub done: u64,
     /// Units of work in all, when known.
     pub total: Option<u64>,
+    /// What a unit is: "domains", "vertices".
+    pub unit: &'static str,
 }
 
 /// How close an iterative scope is to converging: its latest `estimate` of the error, and the `tol`
@@ -115,10 +117,8 @@ pub trait Listen<S: Reports>: Sync {
         Opened::Same
     }
 
-    /// The unit the scope counts in, stated once as its count opens, before its first progress.
-    fn counting(&self, _unit: &'static str) {}
-
-    /// The scope's latest progress.
+    /// The scope's latest progress, heard in order: the scope's other threads wait as it runs, so it
+    /// reports nothing back into the call.
     fn progress(&self, _progress: Progress) {}
 
     /// The scope's latest convergence.
@@ -179,9 +179,6 @@ macro_rules! forwards {
             fn open(&self, scope: &S) -> Opened<'_, S> {
                 (**self).open(scope)
             }
-            fn counting(&self, unit: &'static str) {
-                (**self).counting(unit)
-            }
             fn progress(&self, progress: Progress) {
                 (**self).progress(progress)
             }
@@ -229,10 +226,6 @@ impl<S: Reports, A: Listen<S>, B: Listen<S>> Listen<S> for (A, B) {
                 b.heard_by(&self.1).unwrap_or_else(|| Box::new(())),
             ))),
         }
-    }
-    fn counting(&self, unit: &'static str) {
-        self.0.counting(unit);
-        self.1.counting(unit);
     }
     fn progress(&self, progress: Progress) {
         self.0.progress(progress);
@@ -295,29 +288,36 @@ pub struct Scope<'s, S: Reports> {
     call: &'s Call<'s>,
     // How it ended, when known before the drop; otherwise the drop infers it.
     ended: OnceLock<Ended>,
-    // Summed by `advance`, so reports from several threads stay in order.
+    // Whether its one count has opened.
+    counted: AtomicBool,
+    // Summed by `Work::advance`, so reports from several threads stay in order.
     done: Mutex<u64>,
 }
 
-/// Runs `body` as one call named `root` under `control`; an error carrying an interruption makes
-/// it [`Outcome::Interrupted`] with that reason, the call's own or one an inner call carried out
-/// with `?`, and any other error wins.
+/// Runs `body` as one call named `root` under `control`, and returns what it returns: an error
+/// that carries an interruption, the call's own or one an inner call carried out with `?`, ends
+/// the call interrupted with that reason, and any other error ends it failed.
 ///
 /// # Errors
-/// The body's error, if it carries no interruption.
+/// The body's error.
 pub fn try_run<S: Reports, R, E: Interrupting>(
     control: Control<'_, S>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
-) -> Result<Outcome<R>, E> {
-    match call(control, root, body) {
-        (Ok(result), _) => Ok(Outcome::Completed(result)),
-        (Err(_), Some(reason)) => Ok(Outcome::Interrupted {
-            reason,
-            residue: (),
-        }),
-        (Err(error), None) => Err(error),
-    }
+) -> Result<R, E> {
+    let call = Call {
+        interrupt: control.interrupt(),
+        latch: OnceLock::new(),
+    };
+    let scope = Scope::new(Some(control.listen()), &root, &call);
+    let result = body(&scope);
+    debug_assert!(
+        result.is_err() || call.latch.get().is_none(),
+        "a check returned Err({:?}), but the body returned Ok: propagate check()'s Err with `?`",
+        call.latch.get()
+    );
+    scope.close(&result);
+    result
 }
 
 /// As [`try_run`], for a body whose error is [`Halt`]: every interruption ends the call as
@@ -330,7 +330,7 @@ pub fn run_fallible<S: Reports, R, E>(
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, Halt<E>>,
 ) -> Result<Outcome<R>, E> {
-    match call(control, root, body).0 {
+    match try_run(control, root, body) {
         Ok(result) => Ok(Outcome::Completed(result)),
         Err(Halt::Interruption(reason)) => Ok(Outcome::Interrupted {
             reason,
@@ -340,55 +340,44 @@ pub fn run_fallible<S: Reports, R, E>(
     }
 }
 
-/// As [`try_run`], for a body whose only error is an interruption.
+/// As [`try_run`], for a body whose only error is an interruption, as an [`Outcome`]:
+/// [`Outcome::holding`] attaches the state a resumable call leaves.
 pub fn run<S: Reports, R>(
     control: Control<'_, S>,
     root: S,
     body: impl FnOnce(&Scope<'_, S>) -> Result<R, Interruption>,
 ) -> Outcome<R> {
-    try_run(control, root, body).unwrap_or_else(|reason| Outcome::Interrupted {
-        reason,
-        residue: (),
-    })
-}
-
-// The body's result, and the interruption its error carries, if any.
-fn call<S: Reports, R, E: Interrupting>(
-    control: Control<'_, S>,
-    root: S,
-    body: impl FnOnce(&Scope<'_, S>) -> Result<R, E>,
-) -> (Result<R, E>, Option<Interruption>) {
-    let call = Call {
-        interrupt: control.interrupt(),
-        latch: OnceLock::new(),
-    };
-    let scope = Scope::new(Some(control.listen()), &root, &call);
-    let result = body(&scope);
-    debug_assert!(
-        result.is_err() || call.latch.get().is_none(),
-        "a check returned Err({:?}), but the body returned Ok: propagate check()'s Err with `?`",
-        call.latch.get()
-    );
-    let interrupted = scope.close(&result);
-    (result, interrupted)
+    match try_run(control, root, body) {
+        Ok(result) => Outcome::Completed(result),
+        Err(reason) => Outcome::Interrupted {
+            reason,
+            residue: (),
+        },
+    }
 }
 
 impl<'s, S: Reports> Scope<'s, S> {
     // `scope`, heard as `parent` decides.
     fn new(parent: Option<&'s (dyn Listen<S> + 's)>, scope: &S, call: &'s Call<'s>) -> Self {
-        let listener = parent.and_then(|parent| match parent.open(scope) {
-            Opened::Same => Some(Listener::Parents(parent)),
-            Opened::Skip => None,
-            Opened::With(child) => Some(Listener::Own(child)),
-        });
-        Scope {
-            heard: listener.map(|listener| Heard {
+        let heard = parent.and_then(|parent| {
+            // Before anything hears it open: a name that panics leaves nothing to close.
+            let name = scope.name();
+            let listener = match parent.open(scope) {
+                Opened::Same => Listener::Parents(parent),
+                Opened::Skip => return None,
+                Opened::With(child) => Listener::Own(child),
+            };
+            Some(Heard {
                 listener,
                 opened: Instant::now(),
-                name: scope.name(),
-            }),
+                name,
+            })
+        });
+        Scope {
+            heard,
             call,
             ended: OnceLock::new(),
+            counted: AtomicBool::new(false),
             done: Mutex::new(0),
         }
     }
@@ -408,57 +397,60 @@ impl<'s, S: Reports> Scope<'s, S> {
         result
     }
 
-    /// As [`within`](Self::within), for a part named `root` in vocabulary `I` that this one reads
-    /// [`Within`]: its scopes join this tree, and its interruptions are this call's.
+    /// As [`nest`](Self::nest), for a part of your own code in vocabulary `I`: `body` runs in the
+    /// inner call's root `root`, which opens inside this scope.
     ///
     /// # Errors
     /// `body`'s error.
-    pub fn within_as<I: Reports, R, E: Interrupting>(
+    pub fn nest_as<I: Reports, R, E: Interrupting>(
         &self,
         root: I,
         body: impl FnOnce(&Scope<'_, I>) -> Result<R, E>,
     ) -> Result<R, E>
     where
-        S: Within<I>,
+        S: Nests<I>,
     {
-        self.nest(|control| call(control, root, body).0)
+        self.nest(|control| try_run(control, root, body))
     }
 
-    /// This scope's count of `total` units of work, each a `unit` ("domains", "vertices"): the
-    /// total is stated now, as none done, and the [`Work`] it returns counts them.
-    pub fn count(&self, total: usize, unit: &'static str) -> Work<'_, S> {
-        self.counting(unit);
-        let total = total as u64;
-        self.progress(0, Some(total));
-        Work { scope: self, total }
-    }
-
-    fn counting(&self, unit: &'static str) {
-        if let Some(listener) = self.listener() {
-            listener.counting(unit);
+    /// This scope's count of its work, each unit a `unit` ("domains", "vertices"), and `None` for
+    /// a `total` that is unknown: it opens as none done, and the [`Work`] it returns counts.
+    ///
+    /// A scope has one count: work counted in another unit is a part of its own, in
+    /// [`within`](Self::within). Debug builds panic on a second count, an inlined call's
+    /// ([`nest_inline`](Self::nest_inline)) included where something hears it.
+    pub fn count(&self, total: impl Into<Option<usize>>, unit: &'static str) -> Work<'_, S> {
+        self.counts(unit);
+        let total = total.into().map(|total| total as u64);
+        self.report(|_| 0, total, unit);
+        Work {
+            scope: self,
+            total,
+            unit,
         }
     }
 
-    /// Reports how far this scope got; a later `advance` adds to it. For a total that is unknown
-    /// or grows: [`count`](Self::count) states a known one once.
-    pub fn progress(&self, done: u64, total: Option<u64>) {
-        self.report(|_| done, total);
-    }
-
-    /// Adds `by` units to this scope's progress and reports it, in order across threads.
-    pub fn advance(&self, by: u64, total: Option<u64>) {
-        self.report(|done| done + by, total);
+    // Its one count, its own or an inlined root's.
+    fn counts(&self, unit: &'static str) {
+        debug_assert!(
+            !self.counted.swap(true, Ordering::Relaxed),
+            "a scope has one count, and this one already counts: count {unit} in a part of its own"
+        );
     }
 
     // Under the lock, so reports reach the listener in the order they were counted. Unheard, a
     // count is kept by no one: its threads share no lock.
-    fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>) {
+    fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>, unit: &'static str) {
         let Some(listener) = self.listener() else {
             return;
         };
         let mut done = lock(&self.done);
         *done = next(*done);
-        listener.progress(Progress { done: *done, total });
+        listener.progress(Progress {
+            done: *done,
+            total,
+            unit,
+        });
     }
 
     /// This scope's convergence to `tol`, for an iterative scope whose work is not a count of
@@ -536,10 +528,28 @@ impl<'s, S: Reports> Scope<'s, S> {
         body: impl FnOnce(Control<'_, I>) -> Result<R, E>,
     ) -> Result<R, E>
     where
-        S: Within<I>,
+        S: Nests<I>,
     {
-        let nest = Nest(self);
+        let nest = Nest::<S>::new(self);
         body(Control::new(&nest, &nest))
+    }
+
+    /// As [`nest`](Self::nest), for an inner call that is this scope's own work: its root opens no
+    /// scope here. What the root counts, converges on and reports is this scope's, and the scopes
+    /// inside it open inside this one. A scope that counts its own work has no room for a root's
+    /// count: nest such a call in a scope of its own.
+    ///
+    /// # Errors
+    /// `body`'s error.
+    pub fn nest_inline<I: Reports, R, E>(
+        &self,
+        body: impl FnOnce(Control<'_, I>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        S: Nests<I>,
+    {
+        let inline = Nest::<S, true>::new(self);
+        body(Control::new(&inline, &inline))
     }
 
     fn listener(&self) -> Option<&(dyn Listen<S> + 's)> {
@@ -557,9 +567,8 @@ impl<'s, S: Reports> Scope<'s, S> {
             .map_break(|reason| *self.call.latch.get_or_init(|| reason))
     }
 
-    // Ends as `result` says, closing on drop: interrupted with the reason its error carries, the
-    // one place a scope's end and a runner's outcome are decided, so the two always agree.
-    fn close<R, E: Interrupting>(self, result: &Result<R, E>) -> Option<Interruption> {
+    // Ends as `result` says, closing on drop: interrupted with the reason its error carries.
+    fn close<R, E: Interrupting>(self, result: &Result<R, E>) {
         if let Some(&reason) = self.call.latch.get() {
             debug_assert_eq!(
                 E::from(reason).interruption(),
@@ -573,25 +582,27 @@ impl<'s, S: Reports> Scope<'s, S> {
             (Err(_), Some(reason)) => Ended::Interrupted(reason),
             (Err(_), None) => Ended::Failed,
         });
-        interrupted
     }
 }
 
-/// A scope's count of a known total, from [`Scope::count`]. It reports from any thread, in order.
+/// A scope's count, from [`Scope::count`]. It reports from any thread, in order.
 pub struct Work<'w, S: Reports> {
     scope: &'w Scope<'w, S>,
-    total: u64,
+    total: Option<u64>,
+    unit: &'static str,
 }
 
 impl<'w, S: Reports> Work<'w, S> {
     /// `by` more units done.
     pub fn advance(&self, by: usize) {
-        self.scope.advance(by as u64, Some(self.total));
+        let next = |done| done + by as u64;
+        self.scope.report(next, self.total, self.unit);
     }
 
-    /// Every unit done, whatever was counted so far.
+    /// Every unit done: the total, whatever was counted so far.
     pub fn complete(&self) {
-        self.scope.progress(self.total, Some(self.total));
+        let next = |done| self.total.unwrap_or(done);
+        self.scope.report(next, self.total, self.unit);
     }
 
     /// Runs `body` as the part `scope` that is one unit, counted once it returns `Ok`.
@@ -695,23 +706,55 @@ impl<S: Reports> std::fmt::Debug for Scope<'_, S> {
 }
 
 // An inner call's control, from `Scope::nest`: it interrupts as the outer call does, and hears the
-// inner call's scopes as twins in the outer tree.
-struct Nest<'n, S: Reports>(&'n Scope<'n, S>);
+// inner call's scopes as twins in the outer tree. It is also how an inlined call's root reports:
+// as the outer scope, which goes on after it.
+// With `ROOT`, it is the control `Scope::nest_inline` hands out: the inner root reports through a
+// nest in the scope and opens no twin.
+struct Nest<'n, S: Reports, const ROOT: bool = false> {
+    scope: &'n Scope<'n, S>,
+    // Whether the root it reports for has counted.
+    counts: AtomicBool,
+}
 
-impl<S: Reports> Interrupt for Nest<'_, S> {
-    fn check(&self) -> ControlFlow<Interruption> {
-        self.0.latched()
+impl<'n, S: Reports, const ROOT: bool> Nest<'n, S, ROOT> {
+    fn new(scope: &'n Scope<'n, S>) -> Self {
+        let counts = AtomicBool::new(false);
+        Self { scope, counts }
     }
 }
 
-impl<I: Reports, S: Within<I>> Listen<I> for Nest<'_, S> {
+impl<S: Reports, const ROOT: bool> Interrupt for Nest<'_, S, ROOT> {
+    fn check(&self) -> ControlFlow<Interruption> {
+        self.scope.latched()
+    }
+}
+
+impl<I: Reports, S: Nests<I>, const ROOT: bool> Listen<I> for Nest<'_, S, ROOT> {
     fn open(&self, inner: &I) -> Opened<'_, I> {
-        join(self.0, inner)
+        match ROOT && self.scope.heard.is_some() {
+            true => Opened::With(Box::new(Nest::<S>::new(self.scope))),
+            false => join(self.scope, inner),
+        }
+    }
+    fn progress(&self, Progress { done, total, unit }: Progress) {
+        if !self.counts.swap(true, Ordering::Relaxed) {
+            self.scope.counts(unit);
+        }
+        self.scope.report(|_| done, total, unit);
+    }
+    fn converge(&self, convergence: Convergence) {
+        self.scope.estimate(convergence);
+    }
+    fn hears(&self, level: Level) -> bool {
+        self.scope.hears(S::event_level(level))
+    }
+    fn event(&self, level: Level, event: &I::Event) {
+        self.scope.event(S::event_level(level), || S::event(event));
     }
 }
 
 // The inner scope `inner` as a scope inside `outer`, heard there if anything hears it.
-fn join<'a, I: Reports, S: Within<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Opened<'a, I> {
+fn join<'a, I: Reports, S: Nests<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Opened<'a, I> {
     let Some(listener) = outer.listener() else {
         return Opened::Skip;
     };
@@ -722,18 +765,16 @@ fn join<'a, I: Reports, S: Within<I>>(outer: &'a Scope<'_, S>, inner: &I) -> Ope
     }
 }
 
-// An inner scope's twin in the outer tree, which ends as the inner one ended.
+// An inner scope's twin in the outer tree: what the inner scope reports is the twin's, which ends
+// as the inner scope ended.
 struct Joined<'j, S: Reports>(Scope<'j, S>);
 
-impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
+impl<I: Reports, S: Nests<I>> Listen<I> for Joined<'_, S> {
     fn open(&self, inner: &I) -> Opened<'_, I> {
         join(&self.0, inner)
     }
-    fn counting(&self, unit: &'static str) {
-        self.0.counting(unit);
-    }
-    fn progress(&self, progress: Progress) {
-        self.0.progress(progress.done, progress.total);
+    fn progress(&self, Progress { done, total, unit }: Progress) {
+        self.0.report(|_| done, total, unit);
     }
     fn converge(&self, convergence: Convergence) {
         self.0.estimate(convergence);
@@ -742,9 +783,7 @@ impl<I: Reports, S: Within<I>> Listen<I> for Joined<'_, S> {
         self.0.hears(S::event_level(level))
     }
     fn event(&self, level: Level, event: &I::Event) {
-        if let Some(event) = S::event(event) {
-            self.0.event(S::event_level(level), || event);
-        }
+        self.0.event(S::event_level(level), || S::event(event));
     }
     fn closed(&self, closed: Closed) {
         let _ = self.0.ended.set(closed.ended);

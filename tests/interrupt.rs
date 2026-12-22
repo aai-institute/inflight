@@ -42,9 +42,10 @@ impl Reports for Sum {
 fn sum(xs: &[f64], control: Control<'_, Sum>) -> Outcome<f64> {
     run(control, Sum, |call| {
         let mut total = 0.0;
-        for (k, x) in xs.iter().enumerate() {
+        let terms = call.count(xs.len(), "terms");
+        for x in xs {
             call.check()?;
-            call.progress(k as u64 + 1, Some(xs.len() as u64));
+            terms.advance(1);
             total += x;
         }
         Ok(total)
@@ -99,7 +100,7 @@ fn a_pair_asks_the_first_first_and_both_hear() {
 }
 
 fn three_deep_check(control: Control<'_, Named>) {
-    run(control, CALL, |call| {
+    let _ = run(control, CALL, |call| {
         call.within(Named("block"), |block| {
             block.within(Named("run"), |run| run.check())
         })

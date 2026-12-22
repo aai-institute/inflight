@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use inflight::{
     hear, run, try_run, Closed, Collect, Control, Deadline, Flag, Interrupt, Interrupting,
-    Interruption, Level, Listen, Opened, Outcome, Progress, Reports, Rule, Timings, Within,
+    Interruption, Level, Listen, Nests, Opened, Outcome, Progress, Reports, Rule, Timings,
 };
 mod common;
 use common::{Recorded, Recorder};
@@ -85,21 +85,18 @@ pub fn smooth(x: &mut [f64], control: Control<'_, SmoothScope>) -> Outcome<()> {
     })
 }
 
-impl Within<SmoothScope> for SolveScope {
+impl Nests<SmoothScope> for SolveScope {
     fn scope(inner: &SmoothScope) -> Self {
         Self::Smoothing(inner.clone())
     }
-    fn event(inner: &SmoothEvent) -> Option<SolveEvent> {
-        Some(SolveEvent::Smoothing(inner.clone()))
+    fn event(inner: &SmoothEvent) -> SolveEvent {
+        SolveEvent::Smoothing(inner.clone())
     }
 }
 
 // ---- instrumenting: the entry point
 
-pub fn solve(
-    blocks: &mut [Vec<f64>],
-    control: Control<'_, SolveScope>,
-) -> Result<Outcome<f64>, SolveError> {
+pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Result<f64, SolveError> {
     try_run(control, SolveScope::Solve, |call| {
         let sweeps = call.count(blocks.len(), "blocks");
         let mut worst = 0.0_f64;
@@ -128,20 +125,18 @@ pub fn solve(
 // ---- instrumenting: parallel blocks
 
 pub fn solve_parallel(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Outcome<()> {
-    let total = blocks.len() as u64;
     run(control, SolveScope::Solve, |call| {
+        let sweeps = call.count(blocks.len(), "blocks");
         std::thread::scope(|threads| {
             let handles: Vec<_> = blocks
                 .iter_mut()
                 .enumerate()
                 .map(|(block, x)| {
                     threads.spawn(move || {
-                        call.within(SolveScope::Sweep { block }, |sweep| {
+                        sweeps.within(SolveScope::Sweep { block }, |sweep| {
                             x.iter_mut().for_each(|v| *v *= 0.5);
                             sweep.check()
-                        })?;
-                        call.advance(1, Some(total));
-                        Ok(())
+                        })
                     })
                 })
                 .collect();
@@ -184,10 +179,11 @@ impl Reports for Counting {
     }
 }
 
-pub fn count_to(n: u64, control: Control<'_, Counting>) -> Outcome<u64> {
+pub fn count_to(n: usize, control: Control<'_, Counting>) -> Outcome<usize> {
     run(control, Counting, |call| {
-        for i in 0..n {
-            call.progress(i, Some(n));
+        let steps = call.count(n, "steps");
+        for _ in 0..n {
+            steps.advance(1);
             call.check()?;
         }
         Ok(n)
@@ -327,7 +323,7 @@ fn solve_under_a_flag_and_a_deadline() {
         &mut blocks,
         Control::new(&(&cancel, Deadline::after(Duration::from_secs(30))), &()),
     );
-    assert!(matches!(outcome, Ok(Outcome::Completed(_))));
+    assert!(outcome.is_ok());
 }
 
 #[test]
@@ -336,7 +332,7 @@ fn a_rule_interruption_is_named() {
     let cap = fill_cap(&seen, 3);
     let mut blocks = vec![vec![1.0; 4]; 3];
     match solve(&mut blocks, Control::new(&cap, &cap)) {
-        Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => {}
+        Err(SolveError::Interrupted(reason)) if reason == cap.interruption() => {}
         other => panic!("{other:?}"),
     }
     assert_eq!(cap.interruption(), Interruption::Rule("fill cap"));
@@ -358,12 +354,11 @@ fn rules_and_listeners_compose() {
     let cap = fill_cap(&seen, 1000);
     let stagnation = Stagnation::new(5);
     let mut blocks = vec![vec![1.0; 4]; 2];
-    let outcome = solve(
+    solve(
         &mut blocks,
         Control::new(&(&cap, &stagnation), &(&cap, (&stagnation, &closes))),
     )
     .unwrap();
-    assert!(matches!(outcome, Outcome::Completed(_)));
     assert!(closes.0.load(Relaxed) > 0);
 }
 
@@ -374,10 +369,7 @@ fn a_rule_per_scope_interrupts_the_call() {
     let outcome = solve(&mut blocks, Control::new(&stagnation, &stagnation));
     assert_eq!(
         outcome,
-        Ok(Outcome::Interrupted {
-            reason: Stagnation::INTERRUPTION,
-            residue: ()
-        })
+        Err(SolveError::Interrupted(Stagnation::INTERRUPTION))
     );
 }
 
@@ -452,7 +444,8 @@ fn parallel_blocks_report_ordered_progress() {
         record.progress,
         Some(Progress {
             done: 8,
-            total: Some(8)
+            total: Some(8),
+            unit: "blocks"
         })
     );
     assert_eq!(record.children.len(), 8);

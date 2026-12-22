@@ -20,11 +20,8 @@ impl Lines {
 }
 
 impl Listen<Named> for Lines {
-    fn counting(&self, unit: &'static str) {
-        self.push(format!("counting {unit}"));
-    }
-    fn progress(&self, Progress { done, total }: Progress) {
-        self.push(format!("{done} of {total:?}"));
+    fn progress(&self, Progress { done, total, unit }: Progress) {
+        self.push(format!("{done} of {total:?} {unit}"));
     }
     fn converge(&self, Convergence { estimate, tol }: Convergence) {
         self.push(format!("{estimate:e} to {tol:e}"));
@@ -50,10 +47,9 @@ fn a_count_states_its_unit_and_total_as_it_opens() {
     assert_eq!(
         lines.heard(),
         [
-            "counting blocks",
-            "0 of Some(3)",
-            "2 of Some(3)",
-            "3 of Some(3)"
+            "0 of Some(3) blocks",
+            "2 of Some(3) blocks",
+            "3 of Some(3) blocks"
         ]
     );
 }
@@ -73,7 +69,7 @@ fn a_part_counts_as_one_unit_once_it_completes() {
 #[test]
 fn a_target_reports_each_estimate_against_its_tolerance() {
     let lines = Lines::default();
-    run(Control::listening(&lines), CALL, |call| {
+    let _ = run(Control::listening(&lines), CALL, |call| {
         let target = call.converge(1e-8);
         [1e-2, 1e-5].into_iter().for_each(|e| target.estimate(e));
         Ok(())
@@ -84,7 +80,7 @@ fn a_target_reports_each_estimate_against_its_tolerance() {
 #[test]
 fn an_event_is_heard_at_the_level_its_method_names() {
     let lines = Lines::default();
-    run(Control::listening(&lines), CALL, |call| {
+    let _ = run(Control::listening(&lines), CALL, |call| {
         call.warn(|| 1);
         call.info(|| 2);
         call.debug(|| 3);
@@ -100,17 +96,28 @@ impl Listen<Named> for Counts {}
 
 #[test]
 fn an_event_is_built_only_for_a_listener_that_says_it_hears_its_level() {
-    run(Control::listening(&Counts), CALL, |call| {
+    let _ = run(Control::listening(&Counts), CALL, |call| {
         assert!(!call.hears(Level::Warn));
         call.warn(|| unreachable!("nothing hears an event"));
         Ok(())
     });
     let lines = Lines::default();
-    run(Control::new(&(), &(Counts, &lines)), CALL, |call| {
+    let _ = run(Control::new(&(), &(Counts, &lines)), CALL, |call| {
         assert!(!call.hears(Level::Trace));
         call.debug(|| 3);
         call.trace(|| unreachable!("nothing hears trace"));
         Ok(())
     });
     assert_eq!(lines.heard(), ["Debug 3"]);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "count rows in a part of its own")]
+fn a_second_count_of_a_scope_is_caught_in_debug_builds() {
+    let _ = run(Control::default(), CALL, |call| {
+        call.count(2, "columns").advance(1);
+        call.count(3, "rows").advance(1);
+        Ok(())
+    });
 }

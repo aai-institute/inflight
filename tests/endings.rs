@@ -32,14 +32,7 @@ fn a_scope_ends_as_its_body_returns() {
             Ok::<_, Failure>(())
         })
     });
-    assert_eq!(
-        outcome,
-        Ok(Outcome::Interrupted {
-            reason: Interruption::Requested,
-            residue: ()
-        }),
-        "an error an interruption caused is moot"
-    );
+    assert_eq!(outcome, Err(Failure::Interrupted(Interruption::Requested)));
     let record = outbox.record();
     let ends: Vec<_> = record.children.iter().map(|(_, r)| r.ended()).collect();
     assert_eq!(
@@ -143,10 +136,9 @@ fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
     );
     assert_eq!(
         result,
-        Ok(Outcome::Interrupted {
-            reason: Interruption::Requested,
-            residue: ()
-        })
+        Err(Wrapped::Inner(Failure::Interrupted(
+            Interruption::Requested
+        )))
     );
 }
 
@@ -194,9 +186,9 @@ fn an_interruption_with_context_ends_the_call_interrupted() {
     );
     assert_eq!(
         result,
-        Ok(Outcome::Interrupted {
+        Err(AtIteration::Interrupted {
             reason: Interruption::Requested,
-            residue: ()
+            iteration: 3
         })
     );
 }
@@ -366,7 +358,7 @@ impl Interrupting for Lossy {
 fn an_error_that_loses_the_interruption_is_caught_in_debug_builds() {
     let flag = Flag::default();
     flag.raise(Interruption::Requested);
-    let result: Result<Outcome<()>, Lossy> = try_run(Control::new(&flag, &()), CALL, |call| {
+    let result: Result<(), Lossy> = try_run(Control::new(&flag, &()), CALL, |call| {
         call.within(Named("part"), |part| {
             part.check()?;
             Ok(())
