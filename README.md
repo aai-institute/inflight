@@ -37,7 +37,7 @@ pub fn solve(control: Control<'_, SolveScope>) -> Result<Solution, SolveError> {
 }
 ```
 
-An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a listener hears beside `tol`.
+An iterative scope reports how close it is with `scope.converge(tol).estimate(estimate)`, which a log's row shows beside `tol`.
 
 A scope ends as its closure returns: completed, interrupted, failed or unwound. `try_run` returns the closure's `Result`; an error that carries an interruption (`SolveError: Interrupting`) ends the call interrupted, any other failed. `run`, for a body whose only error is an interruption, and `run_fallible`, for one whose error is `Halt<E>`, return an `Outcome`; `Outcome::holding(state)` hands a resumable computation's state back, and `scope.nest(|control| inner(control))` runs another instrumented algorithm inside this one, its root a scope of this call. See [`guides/instrumenting.md`](guides/instrumenting.md).
 
@@ -64,6 +64,26 @@ Tokens implement `Interrupt`, one method, `check`. Listeners implement only the 
 - `Rule` is a rule of your own on what the call reports, passed as both token and listener; it interrupts with `Interruption::Rule(name)`, so it can be told apart from a cancel.
 
 See [`guides/observing.md`](guides/observing.md).
+
+## The log
+
+A call's log is its scopes and events as lines a person reads top to bottom: the library's own wording (`Display`), indented by depth, each scope closing with its time. A threshold keeps the lines at or above a `Level`; a scope's parts are its children at a finer level. Each line starts with the seconds since the log began, `[   0.08 s]`, left out here. [within](https://github.com/py-econometrics/within)'s, at `Info`:
+
+```text
+setup
+  design: 1000000 observations, 3 terms, 104357 coefficients, unweighted
+  term 0: 100000 levels, intercept, eliminated
+  term 1: 10 levels, intercept
+  term 2: 4347 levels, intercept
+  0 unidentified directions
+  preconditioner: diagonal (climbs on residual ratio above 0.7 for 4 iterations) → schwarz
+setup done in 82.7 ms
+solve: 1 column, tol = 1e-9, maxiter = 1000
+  converged 1 of 1, 6 iterations, largest normal-eq residual (metric, estimate) 2.85e-9
+solve done in 881.4 ms
+```
+
+`log::Log` writes it into a `log::Sink` of your own. See [the guide](guides/observing.md#the-log).
 
 ## Python (`pyo3` feature)
 

@@ -1,0 +1,415 @@
+//! The log: lines at or above the threshold, nested by depth, held scopes written whole, and a
+//! row for each shown scope while it is open.
+
+use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
+
+use inflight::log::{Bar, Log, Record, Sink};
+use inflight::{run, Control, Convergence, Interruption, Level, Progress, Reports, Scope};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Call,
+    Phase,
+    Part(u32),
+    Inner,
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call => write!(f, "call"),
+            Self::Phase => write!(f, "phase: 2 parts"),
+            Self::Part(k) => write!(f, "part {k}"),
+            Self::Inner => write!(f, "inner"),
+        }
+    }
+}
+
+impl Reports for Step {
+    type Event = String;
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Phase => "phase",
+            Self::Part(_) => "part",
+            Self::Inner => "inner",
+        }
+    }
+    fn level(&self) -> Level {
+        match self {
+            Self::Call | Self::Phase => Level::Info,
+            Self::Part(_) => Level::Debug,
+            Self::Inner => Level::Trace,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lines(Mutex<Vec<Record>>);
+
+impl Sink for Lines {
+    fn record(&self, record: Record) {
+        self.0.lock().unwrap().push(record);
+    }
+}
+
+fn texts(sink: &Lines) -> Vec<String> {
+    let lines = sink.0.lock().unwrap();
+    lines
+        .iter()
+        // Without the time it happened at, and the time a closing states.
+        .map(|r| {
+            let line = r.to_string();
+            let (_, said) = line.split_once("] ").expect("a line starts with its time");
+            said.split(" in ").next().unwrap().to_string()
+        })
+        .collect()
+}
+
+type Body<'b> = &'b (dyn Fn(&Scope<'_, Step>) -> Result<(), Interruption> + Sync);
+
+// The lines of a call that runs `body`, logged down to `threshold`.
+fn lines(threshold: Level, body: Body<'_>) -> Vec<String> {
+    let sink = Arc::new(Lines::default());
+    let log = Log::new(sink.clone(), threshold, false);
+    let _ = run(Control::listening(&log), Step::Call, body);
+    texts(&sink)
+}
+
+fn call(threshold: Level) -> Vec<String> {
+    lines(threshold, &|call| {
+        call.event(Level::Info, || "start".to_string());
+        call.within(Step::Part(1), |part| {
+            part.event(Level::Warn, || "careful".to_string());
+            part.within(Step::Inner, |inner| {
+                inner.event(Level::Trace, || "iteration".to_string());
+                Ok(())
+            })
+        })
+    })
+}
+
+#[test]
+fn a_threshold_keeps_lines_at_or_above_it_and_a_hidden_scope_s_warning() {
+    assert_eq!(
+        call(Level::Info),
+        ["call", "  start", "  careful", "call done"]
+    );
+    assert_eq!(
+        call(Level::Trace),
+        [
+            "call",
+            "  start",
+            "  part 1",
+            "    careful",
+            "    inner",
+            "      iteration",
+            "    inner done",
+            "  part done",
+            "call done"
+        ]
+    );
+}
+
+#[test]
+fn scopes_on_other_threads_come_out_whole() {
+    let lines = lines(Level::Trace, &|call| {
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                s.spawn(move || {
+                    call.within(Step::Part(k), |part| {
+                        for i in 0..50 {
+                            part.event(Level::Debug, || format!("{k}.{i}"));
+                            std::thread::yield_now();
+                        }
+                        Ok::<(), Interruption>(())
+                    })
+                });
+            }
+        });
+        Ok(())
+    });
+    assert_eq!(lines.len(), 2 + 4 * 52);
+    // Each part's 52 lines are contiguous.
+    for block in lines[1..lines.len() - 1].chunks(52) {
+        let k = block[0].trim().strip_prefix("part ").unwrap().to_string();
+        assert!(block[1..51]
+            .iter()
+            .all(|l| l.trim().starts_with(&format!("{k}."))));
+        assert_eq!(block[51].trim(), "part done");
+    }
+}
+
+// A sink whose "pause" line tells a part on another thread to close, and stays in the write while
+// that part closes and comes to wait for it.
+struct Pausing {
+    lines: Lines,
+    close: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Sink for Pausing {
+    fn record(&self, record: Record) {
+        let pause = record.text == "pause";
+        self.lines.record(record);
+        if pause {
+            drop(self.close.lock().unwrap().take());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn a_part_closing_as_a_sibling_opens_is_not_written_inside_it() {
+    for _ in 0..25 {
+        let (close, closing) = std::sync::mpsc::channel::<()>();
+        let (opened, open) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(Pausing {
+            lines: Lines::default(),
+            close: Mutex::new(Some(close)),
+        });
+        let log = Log::new(sink.clone(), Level::Trace, false);
+        let _ = run(Control::listening(&log), Step::Call, |call| {
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    call.within(Step::Part(0), |part| {
+                        part.event(Level::Debug, || "held".to_string());
+                        drop(opened);
+                        // Until the sink is in its pause.
+                        let _ = closing.recv();
+                        Ok::<(), Interruption>(())
+                    })
+                });
+                let _ = open.recv();
+                call.event(Level::Info, || "pause".to_string());
+                call.within(Step::Phase, |phase| {
+                    phase.event(Level::Info, || "in the phase".to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    Ok::<(), Interruption>(())
+                })
+            })
+        });
+        let lines = texts(&sink.lines);
+        let at = |text: &str| lines.iter().position(|l| l.trim() == text).unwrap();
+        let (part, phase) = (at("part 0"), at("phase: 2 parts"));
+        assert!(
+            part < phase || part > at("phase done"),
+            "the part's block sits inside the phase: {lines:#?}"
+        );
+    }
+}
+
+#[derive(Default)]
+struct Bars(Mutex<Vec<(u64, Bar)>>);
+
+impl Sink for Bars {
+    fn record(&self, _: Record) {}
+    fn bar(&self, id: u64, bar: Bar) {
+        self.0.lock().unwrap().push((id, bar));
+    }
+}
+
+// The rows' changes of a call that runs `body`, logged down to `threshold`.
+fn rows(
+    threshold: Level,
+    body: impl FnOnce(&Scope<'_, Step>) -> Result<(), Interruption>,
+) -> Vec<(u64, Bar)> {
+    let sink = Arc::new(Bars::default());
+    let log = Log::new(sink.clone(), threshold, true);
+    let _ = run(Control::listening(&log), Step::Call, body);
+    let rows = sink.0.lock().unwrap().clone();
+    rows
+}
+
+// Each row's opening: its id, its parent's, its depth and its wording.
+fn opened(rows: &[(u64, Bar)]) -> Vec<(u64, Option<u64>, usize, &str)> {
+    rows.iter()
+        .filter_map(|(id, bar)| match bar {
+            Bar::Opened {
+                parent,
+                depth,
+                text,
+                ..
+            } => Some((*id, *parent, *depth, text.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn each_scope_the_threshold_reaches_has_a_row_from_its_opening_to_its_closing() {
+    let rows = rows(Level::Info, |call| {
+        call.within(Step::Phase, |phase| {
+            // Below the threshold: no line, no row.
+            phase.within(Step::Part(0), |_| Ok(()))
+        })
+    });
+    let opened = opened(&rows);
+    let (call, phase) = (opened[0].0, opened[1].0);
+    assert_eq!(
+        opened,
+        [
+            (call, None, 0, "call"),
+            (phase, Some(call), 1, "phase: 2 parts")
+        ]
+    );
+    // A scope that reports nothing still has its row: it opens, and it closes.
+    assert_eq!(
+        rows[2..],
+        [(phase, Bar::Closed), (call, Bar::Closed)],
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_row_shows_what_its_own_scope_reports_and_nothing_is_summed() {
+    let body = |call: &Scope<'_, Step>| {
+        for done in [3, 6] {
+            call.within(Step::Part(0), |part| {
+                part.count(10, "steps").advance(done);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    };
+    // The parts are below the threshold: their counts reach no row, the call's least of all.
+    let coarse = rows(Level::Info, body);
+    assert!(coarse.iter().all(|(_, bar)| !matches!(bar, Bar::Count(_))));
+    // Shown, each part's count is its own row's.
+    let fine = rows(Level::Debug, body);
+    let parts: Vec<u64> = opened(&fine)[1..].iter().map(|row| row.0).collect();
+    let counts: Vec<(u64, u64)> = fine
+        .iter()
+        .filter_map(|(id, bar)| match bar {
+            Bar::Count(count) => Some((*id, count.done)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [(parts[0], 0), (parts[0], 3), (parts[1], 0), (parts[1], 6)]
+    );
+}
+
+#[test]
+fn a_count_carries_its_unit_and_a_convergence_its_values_as_reported() {
+    let rows = rows(Level::Info, |call| {
+        let items = call.count(2, "items");
+        let target = call.converge(1e-8);
+        // A convergence may go back; one that is not a number is not shown.
+        [1.0, 1e-4, 1e-2, f64::NAN, 1e-8]
+            .into_iter()
+            .for_each(|estimate| target.estimate(estimate));
+        items.advance(2);
+        Ok(())
+    });
+    let count = |done| {
+        Bar::Count(Progress {
+            done,
+            total: Some(2),
+            unit: "items",
+        })
+    };
+    let converging = |estimate| {
+        Bar::Converging(Convergence {
+            estimate,
+            tol: 1e-8,
+        })
+    };
+    let readings: Vec<Bar> = (rows[1..rows.len() - 1].iter())
+        .map(|(_, bar)| bar.clone())
+        .collect();
+    assert_eq!(
+        readings,
+        [
+            count(0),
+            converging(1.0),
+            converging(1e-4),
+            converging(1e-2),
+            converging(1e-8),
+            count(2)
+        ]
+    );
+}
+
+#[test]
+fn a_row_under_a_hidden_scope_sits_under_the_nearest_shown_one() {
+    let rows = rows(Level::Info, |call| {
+        call.within(Step::Part(0), |part| part.within(Step::Phase, |_| Ok(())))
+    });
+    let opened = opened(&rows);
+    assert_eq!(
+        opened[1],
+        (opened[1].0, Some(opened[0].0), 1, "phase: 2 parts")
+    );
+}
+
+// A part on a worker thread whose own parts run on that thread and on another one.
+#[test]
+fn inside_a_held_scope_a_sibling_from_another_thread_waits_for_the_open_one() {
+    let lines = lines(Level::Trace, &|call| {
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                call.within(Step::Part(0), |held| {
+                    held.within(Step::Inner, |first| {
+                        first.event(Level::Trace, || "first".to_string());
+                        // Opened and closed on another thread while the first is open.
+                        std::thread::scope(|threads| {
+                            threads.spawn(|| {
+                                held.within(Step::Inner, |second| {
+                                    second.event(Level::Trace, || "second".to_string());
+                                    Ok::<(), Interruption>(())
+                                })
+                            });
+                        });
+                        first.event(Level::Trace, || "first again".to_string());
+                        Ok::<(), Interruption>(())
+                    })
+                })
+            });
+        });
+        Ok(())
+    });
+    assert_eq!(
+        lines,
+        [
+            "call",
+            "  part 0",
+            "    inner",
+            "      first",
+            "      first again",
+            "    inner done",
+            "    inner",
+            "      second",
+            "    inner done",
+            "  part done",
+            "call done",
+        ]
+    );
+}
+
+#[test]
+fn a_scope_whose_wording_panics_takes_no_other_scope_s_lines_with_it() {
+    #[derive(Clone, Copy)]
+    struct Worded(Option<&'static str>);
+    impl fmt::Display for Worded {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0.expect("no wording"))
+        }
+    }
+    impl Reports for Worded {
+        type Event = String;
+        fn name(&self) -> &'static str {
+            "part"
+        }
+    }
+    let sink = Arc::new(Lines::default());
+    let log = Log::new(sink.clone(), Level::Info, false);
+    let _ = run(Control::listening(&log), Worded(Some("call")), |call| {
+        let part = |scope| call.within(scope, |_| Ok::<(), Interruption>(()));
+        assert!(catch_unwind(AssertUnwindSafe(|| part(Worded(None)))).is_err());
+        part(Worded(Some("next")))
+    });
+    assert_eq!(texts(&sink), ["call", "  next", "  part done", "part done"]);
+}
