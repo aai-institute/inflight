@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -38,18 +38,18 @@ pub fn interruptible_with<T: Send>(
     mut on_wake: impl FnMut(Python<'_>) -> PyResult<()>,
     work: impl FnOnce(&Flag) -> PyResult<T> + Send,
 ) -> PyResult<T> {
-    let (flag, done, main) = (Flag::new(), AtomicBool::new(false), thread::current());
+    let (flag, done) = (Flag::new(), Done::default());
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             // Dropped as `work` returns or unwinds, so a panic still wakes the main thread to resume it.
-            let _done = Done(&done, main);
+            let _finish = Finish(&done);
             work(&flag)
         });
         // What the wakes raised, or the panic of one, held until `work` ends.
         let mut woke = Ok(Ok(()));
         loop {
             // Read before waking, so the last wake sees everything `work` reported.
-            let finished = done.load(Ordering::Acquire);
+            let finished = *done.lock();
             if let Ok(Ok(())) = woke {
                 woke = match py.check_signals() {
                     Err(signal) => {
@@ -65,7 +65,7 @@ pub fn interruptible_with<T: Send>(
             if finished {
                 break;
             }
-            py.detach(|| thread::park_timeout(SIGNAL_POLL));
+            py.detach(|| done.wait(SIGNAL_POLL));
         }
         // Without the GIL, which the thread may still want as it ends.
         let result = py.detach(|| worker.join());
@@ -74,13 +74,36 @@ pub fn interruptible_with<T: Send>(
     })
 }
 
-// Marks the work done and wakes the main thread when dropped.
-struct Done<'a>(&'a AtomicBool, thread::Thread);
+/// Whether the work is done, and the main thread's wait for it.
+///
+/// Made for each call, not `thread::park_timeout`: on macOS a thread that has parked cannot park
+/// again in a child its process forks, which dies there of SIGTRAP (#117).
+#[derive(Default)]
+struct Done {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
 
-impl Drop for Done<'_> {
+impl Done {
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns once the work is done, or after `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let _ = self
+            .changed
+            .wait_timeout_while(self.lock(), timeout, |done| !*done);
+    }
+}
+
+// Marks the work done and wakes the main thread when dropped.
+struct Finish<'a>(&'a Done);
+
+impl Drop for Finish<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-        self.1.unpark();
+        *self.0.lock() = true;
+        self.0.changed.notify_one();
     }
 }
 
