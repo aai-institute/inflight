@@ -83,7 +83,7 @@ solve: 1 column, tol = 1e-9, maxiter = 1000
 solve done in 881.4 ms
 ```
 
-`log::Log` writes it into a `log::Sink` of your own. See [the guide](guides/observing.md#the-log).
+`log::Log` writes it into a `log::Sink` of your own; with the `tracing` feature, `log::Spans` reports it as `tracing` spans and events. See [the guide](guides/observing.md#the-log).
 
 ## Python (`pyo3` feature)
 

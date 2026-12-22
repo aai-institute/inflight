@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scope::warn`, `info`, `debug` and `trace`: an event at that level (#91).
 - `Listen::hears(level)`: whether a listener hears events at `level`, asked before an event is built, `false` by default; `Scope::hears(level)` asks the call's listeners (#91).
 - `log::Log`: a listener that writes a call as lines a person reads top to bottom, the library's own wording (`Display`) laid out by depth with each scope's time, into a `log::Sink`. A worker thread's scopes are held and written whole. With `bars` on, each open scope the threshold reaches has a row, which the sink hears open, change as the scope itself counts or converges, and close (#91).
+- Feature `tracing`: `log::Spans`, a listener that reports a call as `tracing` spans and events under a target, at their levels (#91).
 - Python: `logged(py, logger, timeout, work)` runs work under a `Limits` and a signal, its log going to a Python logger at its level, its open scopes drawn as tqdm rows on a console, and `logged_here` on the calling thread, for work too short to be worth a thread of its own (#91).
 - Python: `name_trace_level(py)` names level 5 `TRACE`, for a library's module to call as it is imported (#91).
 - `log::Bytes` and `log::Seconds`: a byte count and a duration as a log line words them (#91).

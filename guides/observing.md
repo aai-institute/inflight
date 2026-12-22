@@ -214,6 +214,7 @@ solve(&mut blocks, Control::listening(&log))?;
 
 - **Parallel scopes stay whole.** Lines from the thread that opened the call are written as they happen. A scope opened on another thread, or beside a sibling still open, is held and written whole when it closes, after a sibling that is being written as it happens.
 - **Rows.** With `bars`, each scope the threshold reaches has a row from its opening to its closing: the sink hears `Bar::Opened` with the scope's text, its depth and the row it sits under, then `Bar::Count` and `Bar::Converging` as the scope itself reports them, and `Bar::Closed`. Nothing is summed: a scope that reports neither has a row that shows only how long it has run.
+- **`tracing`.** With the `tracing` feature, `log::Spans::new(target)` reports the call as `tracing` spans and events at their levels.
 
 ## Python
 

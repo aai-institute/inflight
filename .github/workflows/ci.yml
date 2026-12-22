@@ -50,9 +50,9 @@ jobs:
         include:
           # The crate's MSRV; nalgebra 0.35 needs 1.90, through wide 1.8.
           - rust: 1.88.0
-            features: pyo3,rayon,testing,faer,ndarray
+            features: pyo3,tracing,rayon,testing,faer,ndarray
           - rust: 1.90.0
-            features: pyo3,rayon,testing,faer,ndarray,nalgebra
+            features: pyo3,tracing,rayon,testing,faer,ndarray,nalgebra
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
