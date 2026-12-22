@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dyn_stack::{MemStack, StackReq};
 
-use super::Pieces;
+use super::{pool, Pieces};
 
 /// One workspace per piece, side by side on a stack, each on one alignment: a cache line, or the
 /// widest a piece asks.
@@ -112,10 +112,14 @@ fn split(
     let left = workers / 2;
     let carved = region.array(left);
     let (mine, rest) = stack.make_aligned_uninit::<u8>(carved.size_bytes(), carved.align_bytes());
-    rayon::join(
-        || split(MemStack::new(mine), region, left, work),
-        || split(rest, region, workers - left, work),
-    );
+    let mut mine = || split(MemStack::new(mine), region, left, work);
+    let mut rest = || split(rest, region, workers - left, work);
+    if pool::left_behind() {
+        mine();
+        rest();
+    } else {
+        rayon::join(mine, rest);
+    }
 }
 
 #[cfg(test)]
