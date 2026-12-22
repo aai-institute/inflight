@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Python: `interruptible` and `interruptible_with` wait for the work's thread without the GIL. They hung where that thread needed it as it ended, for a thread-local's cleanup or after a panic in `on_wake`.
 - Python: `interruptible` and `interruptible_with` work in a forked child whose parent called them before. On macOS the child died of SIGTRAP (#117).
+- Python: a panic that a signal handler raises, as one calling a Rust extension can, interrupts the work of `interruptible` and `interruptible_with` and resumes once it ends. The call hung if the work ran until interrupted.
 
 ## [0.7.3] - 2026-12-17
 

@@ -7,9 +7,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
+use pyo3::panic::PanicException;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
-use inflight::Interrupt;
+use inflight::{Interrupt, Interruption};
 
 fn main() {
     Python::initialize();
@@ -109,6 +111,36 @@ fn main() {
         });
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"wake's own panic"));
 
+        // So does a panic a signal handler raises, as one that calls a panicking extension does.
+        let globals = PyDict::new(py);
+        globals
+            .set_item("Panic", py.get_type::<PanicException>())
+            .expect("sets the exception");
+        py.run(
+            c"import signal, threading\n\
+              def handler(*_): raise Panic(\"handler's own panic\")\n\
+              signal.signal(signal.SIGINT, handler)\n\
+              threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,)).start()",
+            Some(&globals),
+            None,
+        )
+        .expect("installs the handler and the timer");
+        let mut reason = None;
+        let panic = panic_of(|| {
+            let _ = inflight::interruptible(py, |control| {
+                while reason.is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    reason = control.check().break_value();
+                }
+                Ok(())
+            });
+        });
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some("handler's own panic")
+        );
+        assert_eq!(reason, Some(Interruption::Signal));
+
         #[cfg(unix)]
         waits_in_a_forked_child(py);
     });
@@ -117,6 +149,15 @@ fn main() {
 /// A child forked after the calls above, which waited on this thread, can wait too (#117).
 #[cfg(unix)]
 fn waits_in_a_forked_child(py: Python<'_>) {
+    // The timers may still be ending, and a fork copies whatever lock they hold.
+    py.run(
+        c"import threading\n\
+          for thread in threading.enumerate():\n\
+          \x20   if isinstance(thread, threading.Timer): thread.join()",
+        None,
+        None,
+    )
+    .expect("joins the timers");
     let os = py.import("os").expect("imports os");
     let child = os.call_method0("fork").expect("forks");
     if child.extract::<i32>().expect("a pid") == 0 {
