@@ -108,13 +108,44 @@ fn main() {
             );
         });
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"wake's own panic"));
+
+        #[cfg(unix)]
+        waits_in_a_forked_child(py);
     });
+}
+
+/// A child forked after the calls above, which waited on this thread, can wait too (#117).
+#[cfg(unix)]
+fn waits_in_a_forked_child(py: Python<'_>) {
+    let os = py.import("os").expect("imports os");
+    let child = os.call_method0("fork").expect("forks");
+    if child.extract::<i32>().expect("a pid") == 0 {
+        // A hung child dies of SIGALRM.
+        let alarm = py
+            .import("signal")
+            .and_then(|signal| signal.call_method1("alarm", (5,)));
+        let waited = inflight::interruptible(py, |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(7)
+        });
+        let failed = alarm.is_err() || !matches!(waited, Ok(7));
+        if failed {
+            eprintln!("signal: in the child: alarm {alarm:?}, wait {waited:?}");
+        }
+        // Ends the child here, without the parent's exit handlers.
+        let _ = os.call_method1("_exit", (i32::from(failed),));
+    }
+    let (_, status): (i32, i32) = os
+        .call_method1("waitpid", (child, 0))
+        .and_then(|ended| ended.extract())
+        .expect("waits for the child");
+    assert_eq!(status, 0, "the forked child's wait status");
 }
 
 /// The panic `f` ends in, without the default hook's report of it; a hang of `f` fails the test after 5 s.
 fn panic_of(f: impl FnOnce()) -> Box<dyn Any + Send> {
     let (finished, watched) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
+    let watchdog = std::thread::spawn(move || {
         if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(Duration::from_secs(5)) {
             eprintln!("signal: the call hung");
             std::process::exit(1);
@@ -125,5 +156,7 @@ fn panic_of(f: impl FnOnce()) -> Box<dyn Any + Send> {
     let panicked = panic::catch_unwind(AssertUnwindSafe(f));
     panic::set_hook(hook);
     drop(finished);
+    // Gone before a later fork, which would copy whatever lock it held.
+    watchdog.join().expect("the watchdog ends");
     panicked.expect_err("f panics")
 }
