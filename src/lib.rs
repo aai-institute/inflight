@@ -2,10 +2,15 @@
 //! chooses and learn why it ended, hear what it reports, run parallel work whose results do not
 //! depend on the thread count, and take blocks of columns from any matrix library in packs whose
 //! results do not depend on the columns they ride with.
+//!
+//! The `guide` module shows how to instrument an algorithm and how to listen to one.
 
 #![deny(missing_docs)]
 
 mod controls;
+// Documentation alone: rustdoc builds it, for docs.rs and for its doctests.
+#[cfg(doc)]
+pub mod guide;
 mod listeners;
 pub mod log;
 mod observe;

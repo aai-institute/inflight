@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Interruption` implements `Display`, naming its cause: "a signal", "its deadline", "the caller", "the rule …" (#91).
 - `parallel::Partition::heap_bytes()`: the bytes a partition holds on the heap (#91).
 - `Scope::nest_inline(|control| ..)`: as `nest`, for an inner call that is the scope's own work. Its root opens no scope; what it counts, converges on and reports is the scope's, and the scopes inside it open there (#91).
+- The guides are part of the API documentation, in the `guide` module, and their examples compile and run as doctests.
 
 ### Changed
 
