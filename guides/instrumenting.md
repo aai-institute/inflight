@@ -2,11 +2,18 @@
 
 You write four things: what your algorithm reports, how its errors carry an interruption, a `Control` parameter on each entry point, and a call to inflight around each entry point's body. Your algorithm never learns what any listener does with a report.
 
+The examples instrument one small solver; [`solver.rs`](https://github.com/aai-institute/inflight/blob/main/guides/solver.rs) holds it whole.
+
 ## 1. Name what you report
 
 Write two plain enums: the parts of a run that have a start and an end (scopes), and the things that happen inside them (events). Give the call itself a scope too: every call is named by its root. Link them once, and name each kind of scope by hand.
 
 ```rust
+# mod solver { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/guides/solver.rs")); }
+# use solver::*;
+use inflight::{Level, Reports};
+use std::fmt;
+
 #[derive(Clone, Debug)]
 pub enum SolveScope {
     Solve,                           // the call's root
@@ -20,7 +27,7 @@ pub enum SolveEvent {
     Smoothing(SmoothEvent),
 }
 
-impl inflight::Reports for SolveScope {
+impl Reports for SolveScope {
     type Event = SolveEvent;
     fn name(&self) -> &'static str {
         match self {
@@ -38,8 +45,23 @@ impl inflight::Reports for SolveScope {
     }
 }
 
-impl fmt::Display for SolveScope { .. }          // "solve", "sweep 3", ..: a log's wording
-impl fmt::Display for SolveEvent { .. }
+impl fmt::Display for SolveScope {                // a log's wording
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sweep { block } => write!(f, "sweep {block}"),
+            _ => f.write_str(self.name()),
+        }
+    }
+}
+
+impl fmt::Display for SolveEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Step { residual } => write!(f, "residual {residual:.1e}"),
+            Self::Smoothing(SmoothEvent::Swept) => f.write_str("smoothed"),
+        }
+    }
+}
 ```
 
 - Events are owned values. Building one costs nothing when no listener hears it (step 4).
@@ -68,6 +90,8 @@ impl fmt::Display for SolveEvent { .. }
           "counting"
       }
   }
+  # let outcome = inflight::run(inflight::Control::default(), Counting, |call| call.check());
+  # assert_eq!(outcome, inflight::Outcome::Completed(()));
   ```
 
 ## 2. Let your error carry an interruption
@@ -75,6 +99,8 @@ impl fmt::Display for SolveEvent { .. }
 `check()?` turns an interruption into your error through `From<Interruption>`. `Interrupting` tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other:
 
 ```rust
+use inflight::Interruption;
+
 #[derive(Debug)]
 pub enum SolveError {
     Singular { block: usize },
@@ -95,6 +121,9 @@ impl inflight::Interrupting for SolveError {
         }
     }
 }
+# use inflight::Interrupting;
+# let reason = Interruption::Requested;
+# assert_eq!(SolveError::from(reason).interruption(), Some(reason));
 ```
 
 An error that wraps another one forwards `interruption()` to it, so an interruption deep inside a wrapped error is still recognized. `From<Interruption>` and `interruption()` must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
@@ -104,8 +133,13 @@ An interruption is imposed from outside. Your algorithm's own ending, such as a 
 ## 3. Take a `Control`
 
 ```rust
+# mod solver { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/guides/solver.rs")); }
+# use solver::*;
+use inflight::Control;
+
 pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>)
     -> Result<f64, SolveError>
+# { todo!() }
 ```
 
 A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point. A plain entry point beside it that takes none passes `Control::default()`, or, with the `tracing` feature, `Control::listening(&log::Spans::new("mylib"))`, so a Rust caller sees the log through a subscriber without passing a control; with none, the call opens nothing.
@@ -113,6 +147,10 @@ A `Control` holds what may interrupt the call and what listens to it. Callers pa
 ## 4. Run the body inside inflight
 
 ```rust
+# mod solver { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/guides/solver.rs")); }
+# use solver::*;
+# use inflight::Control;
+# fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>) -> Result<f64, SolveError> {
 inflight::try_run(control, SolveScope::Solve, |call| {
     let sweeps = call.count(blocks.len(), "blocks");        // the call's count, its total stated now
     let mut worst = 0.0_f64;
@@ -135,6 +173,11 @@ inflight::try_run(control, SolveScope::Solve, |call| {
     }
     Ok(worst)
 })
+# }
+# let solved = solve(&mut [vec![1.0], vec![1.0]], Control::default());
+# assert_eq!(solved, Ok(0.5_f64.powi(10)));
+# let failed = solve(&mut [vec![1.0], vec![]], Control::default());
+# assert_eq!(failed, Err(SolveError::Singular { block: 1 }));
 ```
 
 The second argument names the call: it is the root scope, and `call` is its side.
@@ -172,6 +215,15 @@ Two runners return an `Outcome` instead, `Completed(result)` or `Interrupted { r
 A resumable algorithm keeps its state outside the closure and attaches it afterwards. `holding` makes it the result when the call completes and the residue when it is interrupted:
 
 ```rust
+# mod solver { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/guides/solver.rs")); }
+# use solver::*;
+use inflight::{Control, Outcome};
+
+pub struct Iterate {
+    pub x: f64,
+    pub k: u64,
+}
+
 pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<Iterate, Iterate> {
     inflight::run(control, SolveScope::Solve, |call| {
         while state.k < 100 {
@@ -185,6 +237,17 @@ pub fn iterate(mut state: Iterate, control: Control<'_, SolveScope>) -> Outcome<
     })
     .holding(state)
 }
+# let seen = std::sync::atomic::AtomicU64::new(0);
+# let cap = inflight::Rule::new("cap", |_: &SolveEvent| {
+#     seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 9
+# });
+# let start = Iterate { x: 1.0, k: 0 };
+# let Outcome::Interrupted { residue, .. } = iterate(start, Control::new(&cap, &cap)) else {
+#     panic!("the cap interrupts it");
+# };
+# assert_eq!(residue.k, 10);
+# let resumed = iterate(residue, Control::default());
+# assert!(matches!(resumed, Outcome::Completed(Iterate { k: 100, .. })));
 ```
 
 The caller resumes by passing the residue back in: `iterate(residue, control)`.
@@ -194,6 +257,18 @@ The caller resumes by passing the residue back in: `iterate(residue, control)`.
 An inner algorithm takes a `Control` of *its* vocabulary. Say once how its scopes and events read in yours, then hand it the control `nest` makes:
 
 ```rust
+# mod solver { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/guides/solver.rs")); }
+# use solver::*;
+# #[derive(Clone, Debug)]
+# pub enum SolveScope { Solve, Smoothing(SmoothScope) }
+# #[derive(Clone, Debug)]
+# pub enum SolveEvent { Smoothing(SmoothEvent) }
+# impl inflight::Reports for SolveScope {
+#     type Event = SolveEvent;
+#     fn name(&self) -> &'static str { "solve" }
+# }
+use inflight::Level;
+
 impl inflight::Nests<SmoothScope> for SolveScope {
     fn scope(inner: &SmoothScope) -> Self {
         Self::Smoothing(inner.clone())
@@ -209,7 +284,15 @@ impl inflight::Nests<SmoothScope> for SolveScope {
     }
 }
 
+# let x = &mut [1.0];
+# let smoothings = inflight::Collect::new(|event: &SolveEvent| Some(event.clone()));
+# let control = inflight::Control::listening(&smoothings);
+# let outcome = inflight::run(control, SolveScope::Solve, |call| {
 call.nest(|control| smooth(x, control).into_result())?;
+# Ok(())
+# });
+# assert_eq!(outcome, inflight::Outcome::Completed(()));
+# assert_eq!(smoothings.into_inner().len(), 1);
 ```
 
 - The inner call's root, read through `Nests`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
@@ -238,14 +321,31 @@ Where to put them:
 - **Keep scopes out of hot loops.** Passing a scope into a per-pivot loop cost approx-chol 2–3% of its instructions, even with no listener. Run the hot loop in chunks, and report and check between chunks:
 
   ```rust
+  # use inflight::{Control, Interruption, Outcome, Reports, Scope};
+  # struct Factorization;
+  # enum FactorizationEvent { Fill { entries: usize } }
+  # impl Reports for Factorization {
+  #     type Event = FactorizationEvent;
+  #     fn name(&self) -> &'static str { "factorization" }
+  # }
+  # const CHUNK: usize = 256;
+  # fn pivot(_n: usize) {}
+  # fn stored() -> usize { 0 }
+  # fn eliminate(elimination: &Scope<'_, Factorization>, total: usize) -> Result<usize, Interruption> {
+  let pivots = elimination.count(total, "pivots");
+  let mut done = 0;
   while done < total {
       let n = CHUNK.min(total - done);
       pivot(n);                                  // no scope in here
       done += n;
-      pivots.advance(n);                         // `pivots` is `elimination.count(total, "pivots")`
+      pivots.advance(n);
       elimination.debug(|| FactorizationEvent::Fill { entries: stored() });
       elimination.check()?;
   }
+  # Ok(done)
+  # }
+  # let outcome = inflight::run(Control::default(), Factorization, |call| eliminate(call, 1000));
+  # assert_eq!(outcome, Outcome::Completed(1000));
   ```
 
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
