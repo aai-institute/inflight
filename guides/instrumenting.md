@@ -37,6 +37,9 @@ impl inflight::Reports for SolveScope {
         }
     }
 }
+
+impl fmt::Display for SolveScope { .. }          // "solve", "sweep 3", ..: a log's wording
+impl fmt::Display for SolveEvent { .. }
 ```
 
 - Events are owned values. Building one costs nothing when no listener hears it (step 4).
@@ -47,9 +50,10 @@ impl inflight::Reports for SolveScope {
   | `Warn` | none: a warning is an event | something the caller should know: a value was clamped, a direction was left unidentified |
   | `Info` | the call and its phases, such as setup and solve | what the call was given and what it produced: the problem's size, the method chosen, the final residual |
   | `Debug` | one part of a phase, such as one block | what that part saw |
-  | `Trace` | one iteration | what that iteration saw |
+  | `Trace` | anything finer | anything finer |
 
-  A scope's level is what `level` returns, `Info` unless you override it. An event's level is chosen where you report it: `scope.warn(..)`, `info`, `debug` or `trace` (step 4).
+  A scope's level is what `level` returns, `Info` unless you override it. An event's level is chosen where you report it: `scope.warn(..)`, `info`, `debug` or `trace` (step 4). A log at `Info` writes the `Warn` and `Info` lines and hides the finer ones. Each open scope a log's threshold reaches has a row of its own, so make a scope of what a person would want a line for.
+- `Display` is the wording a log writes: the scope's line as it opens, the event's line. Say what a person needs, with the numbers that identify it (a block, a column), in the library's own terms. In Python, a scope's progress row is labelled by its wording up to the first `: `, so put the name first and the parameters after it: `solve: 40 columns, tol = 1e-8` has the row `solve`.
 - `name` is the same for every scope of a kind: `Sweep { block }` is `"sweep"` for every block. Listeners such as `Timings` sum under it.
 - Give each entry point that reports something different its own scope enum: `reduce` has `ReductionScope`, `factor` has `FactorizationScope`. A listener written for one then cannot be passed to the other.
 - An entry point that reports nothing and only checks still names its call, with a unit struct whose `Event` is `std::convert::Infallible`:
@@ -68,7 +72,7 @@ impl inflight::Reports for SolveScope {
 
 ## 2. Let your error carry an interruption
 
-`check()?` turns an interruption into your error through `From<Interruption>`. `Interrupting` tells inflight which of your errors *are* that interruption, so it can return `Outcome::Interrupted` for them and pass every other error through:
+`check()?` turns an interruption into your error through `From<Interruption>`. `Interrupting` tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other:
 
 ```rust
 #[derive(Debug)]
@@ -101,10 +105,10 @@ An interruption is imposed from outside. Your algorithm's own ending, such as a 
 
 ```rust
 pub fn solve(blocks: &mut [Vec<f64>], control: Control<'_, SolveScope>)
-    -> Result<Outcome<f64>, SolveError>
+    -> Result<f64, SolveError>
 ```
 
-A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point, with no second form that takes none.
+A `Control` holds what may interrupt the call and what listens to it. Callers pass `Control::default()` for neither, `Control::new(&flag, &())` for a Ctrl-C flag, or `Control::new(&(flag, deadline), &(bar, log))` for two of each. Take one `Control` per entry point. A plain entry point beside it that takes none passes `Control::default()`.
 
 ## 4. Run the body inside inflight
 
@@ -140,26 +144,27 @@ Inside a scope you have these calls:
 | Call | Meaning |
 |---|---|
 | `scope.within(child, \|child\| ..)` | Run a part with its own start and end. |
-| `scope.count(total, "unit")` | This scope's count of a known total, stated as none done. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
-| `scope.progress(done, total)`, `scope.advance(by, total)` | Set or add to a count whose total is unknown or grows; `total` is `Option<u64>`. |
+| `scope.count(total, "unit")` | This scope's count, opened at none done; `count(None, "unit")` where the total is unknown. The `Work` it returns counts: `advance(by)`, in order across threads; `complete()`; `within(child, \|child\| ..)`, a part that is one unit. |
 | `scope.converge(tol)` | An iterative scope's convergence. The `Target` it returns takes each error estimate, `estimate(e)`. It does not add up across scopes, and may go back. |
 | `scope.info(\|\| event)`, `warn`, `debug`, `trace` | Report an event at that level. The closure runs only if someone hears the level. `scope.event(level, \|\| event)` takes a level decided at run time. |
 | `scope.hears(level)` | Whether anyone hears `level`, for work done only to report (a summary over a chunk). |
 | `scope.check()?` | A safe point. Returns `Err(Interruption)` if the call's control interrupts it; tokens answer with `ControlFlow`, and inflight turns a `Break` into this `Err` so that it sits next to your own `?`. |
 | `scope.nest(\|control\| inner(control))` | Run an instrumented inner algorithm inside this scope (step 6). |
 
-A scope has one progress count: `count` opens it at none done, `progress` sets it and `advance` adds to it, so a resumed scope can set where it starts and then advance.
+A scope has one count: work counted in another unit is a part of its own, and debug builds panic on a second count. A resumed scope first advances by what its residue had done.
 
-How a scope ends follows from what its closure returns; you never close one by hand:
+`try_run`, `within` and `nest` return what their closure returns. How a scope that `try_run` or `within` opened ends follows from that; you never close one by hand:
 
-| The closure | The scope ends | `try_run` returns |
-|---|---|---|
-| returns `Ok` | completed | `Ok(Outcome::Completed(..))` |
-| returns an error whose `interruption()` is `Some(reason)` | interrupted | `Ok(Outcome::Interrupted { reason, .. })`, also for an inner call's own interruption carried out with `?` |
-| returns any other error | failed | `Err(e)`, even if the call was also interrupted (e.g. a parallel sibling was) |
-| panics | unwound | the panic continues |
+| The closure | The scope ends |
+|---|---|
+| returns `Ok` | completed |
+| returns an error whose `interruption()` is `Some(reason)`, also an inner call's own interruption carried out with `?` | interrupted |
+| returns any other error, even if the call was also interrupted (e.g. a parallel sibling was) | failed |
+| panics | unwound, and the panic continues |
 
-An infallible body uses `inflight::run`, whose closure returns `Result<R, Interruption>` and which returns `Outcome<R>`. A body whose error is `Halt<E>` (an interruption or your own `E`) uses `run_fallible`. `Outcome::into_result()` turns an inner call's `Outcome` back into `Result<R, Interruption>` for `?`, and `Outcome::map` changes the result and keeps an interruption.
+A scope an inner call opens under `nest` ends as that call ended, whatever `nest`'s closure returns after it.
+
+Two runners return an `Outcome` instead, `Completed(result)` or `Interrupted { reason, residue }`, for a call that can be resumed (step 5): `inflight::run` for an infallible body, whose closure returns `Result<R, Interruption>`, and `run_fallible` for a body whose error is `Halt<E>` (an interruption or your own `E`). `Outcome::into_result()` turns an inner call's `Outcome` back into `Result<R, Interruption>` for `?`, and `Outcome::map` changes the result and keeps an interruption.
 
 ## 5. Hand back what an interrupted call leaves
 
@@ -188,26 +193,30 @@ The caller resumes by passing the residue back in: `iterate(residue, control)`.
 An inner algorithm takes a `Control` of *its* vocabulary. Say once how its scopes and events read in yours, then hand it the control `nest` makes:
 
 ```rust
-impl inflight::Within<SmoothScope> for SolveScope {
+impl inflight::Nests<SmoothScope> for SolveScope {
     fn scope(inner: &SmoothScope) -> Self {
         Self::Smoothing(inner.clone())
     }
-    fn event(inner: &SmoothEvent) -> Option<SolveEvent> {
-        Some(SolveEvent::Smoothing(inner.clone()))       // `None` drops a chatty event
+    fn event(inner: &SmoothEvent) -> SolveEvent {
+        SolveEvent::Smoothing(inner.clone())
     }
-    fn event_level(_inner: Level) -> Level {
-        Level::Trace                                     // its events sit below your phases
+    fn event_level(inner: Level) -> Level {
+        match inner {
+            Level::Warn => Level::Warn,                  // still something the caller should know
+            _ => Level::Trace,                           // the rest sits below your phases
+        }
     }
 }
 
 call.nest(|control| smooth(x, control).into_result())?;
 ```
 
-- The inner call's root, read through `Within`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
+- The inner call's root, read through `Nests`, opens a scope inside yours. The inner call's scopes and events join your tree beneath it, its root progress is that scope's progress, and its checks and interruptions are your call's.
 - Each inner call through the control opens a scope of its own: two calls in one `nest` are two sibling scopes.
-- An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its `Outcome::Interrupted` and go on, or carry it out with `?`, and your call ends interrupted with that reason.
-- The `Within` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary already reads itself unchanged.
-- `scope.within_as(inner_root, |inner| ..)` does the same for a part of your own code written in another vocabulary.
+- An inner call may pair `control.interrupt()` with a token of its own. When only that token interrupts it, your body decides: handle its interruption and go on, or carry it out with `?`, and your call ends interrupted with that reason.
+- The `Nests` impl lives on your type, so it works even when the inner events are another crate's. Every vocabulary whose scopes and events are `Clone` already reads itself unchanged.
+- `scope.nest_inline(|control| ..)` runs an inner call that is your scope's own work: its root opens no scope, what it counts, converges on and reports is your scope's, and the scopes inside it open in yours.
+- `scope.nest_as(inner_root, |inner| ..)` runs a part of your own code written in another vocabulary, in a root `inner_root` inside your scope.
 
 ## 7. Choose your safe points
 
@@ -240,5 +249,6 @@ Where to put them:
 
 - To report about a chunk, sum it up inside the loop (a counter or a maximum) and report the summary at the boundary. Sampling single iterations costs the same and says less.
 - Report at the finest grain that is still cheap, at its level. Callers who want less set a coarser threshold; nobody can get more than you report.
+- **Bound what a held part reports.** A log holds a part that runs on a worker thread until it closes, then writes it whole; per-iteration events at `Trace` in a part that runs long are held that long. Report a part's summary as it closes, not each of its steps, where steps are many.
 - Many short tasks: one scope for the scheduler, its count advanced a chunk at a time, and a lazy event, rather than a scope per task.
-- **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind a microsecond of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.
+- **Give each check some work.** A `Deadline` (and so Python's `Limits`) reads the clock at every check, about 15–20 ns: a build of 2¹⁸ blocks of 4 vertices, checking per block, ran 6% slower under a one-hour deadline. Behind 20 microseconds of work or more, a check costs under 0.1%; for many tiny pieces, check every few pieces rather than at each one.

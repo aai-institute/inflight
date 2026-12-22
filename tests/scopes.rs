@@ -25,7 +25,7 @@ fn a_recorder_keeps_the_tree_in_starting_order() {
         for name in ["first", "second"] {
             call.within(Named(name), |block| {
                 block.within(Named("run"), |run| {
-                    run.progress(3, Some(4));
+                    run.count(4, "steps").advance(3);
                     run.event(Level::Info, || 12);
                     Ok(())
                 })
@@ -51,36 +51,41 @@ fn a_recorder_keeps_the_tree_in_starting_order() {
         run.progress,
         Some(Progress {
             done: 3,
-            total: Some(4)
+            total: Some(4),
+            unit: "steps"
         })
     );
 }
 
-// A resumed call starts from its residue's count, then advances.
+// A resumed call counts what its residue had done, then goes on.
 #[test]
-fn advance_continues_from_reported_progress() {
+fn a_resumed_count_goes_on_from_what_was_done() {
     let tally = AsOne::default();
-    run(Control::new(&(), &tally), CALL, |call| {
+    let _ = run(Control::new(&(), &tally), CALL, |call| {
         call.within(Named("part"), |part| {
-            part.progress(500, Some(1000));
-            part.advance(1, Some(1000));
+            let steps = part.count(1000, "steps");
+            steps.advance(500);
+            steps.advance(1);
             Ok::<(), Interruption>(())
         })
     });
-    assert_eq!(tally.progress(), [(500, Some(1000)), (501, Some(1000))]);
+    assert_eq!(
+        tally.progress(),
+        [0, 500, 501].map(|done| (done, Some(1000)))
+    );
 }
 
 #[test]
 fn parallel_scopes_each_keep_their_own_record() {
     let (recorder, outbox) = Recorder::<Named>::new();
     let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    run(Control::new(&(), &recorder), CALL, |call| {
+    let _ = run(Control::new(&(), &recorder), CALL, |call| {
         thread::scope(|threads| {
             for (k, name) in names.into_iter().enumerate() {
                 threads.spawn(move || {
                     call.within(Named(name), |block| {
                         block.event(Level::Info, || k as u64);
-                        block.progress(k as u64, None);
+                        block.count(None, "steps").advance(k);
                         Ok::<_, Interruption>(())
                     })
                 });
@@ -101,15 +106,16 @@ fn parallel_scopes_each_keep_their_own_record() {
 // Each block advances the call's count from its own thread, while its own scope is open.
 #[test]
 fn parallel_advances_end_at_their_total() {
-    const BLOCKS: u64 = 8;
+    const BLOCKS: usize = 8;
     for _ in 0..2000 {
         let (recorder, outbox) = Recorder::<Named>::new();
-        run(Control::new(&(), &recorder), CALL, |call| {
+        let _ = run(Control::new(&(), &recorder), CALL, |call| {
+            let blocks = call.count(BLOCKS, "blocks");
             thread::scope(|threads| {
                 for _ in 0..BLOCKS {
                     threads.spawn(|| {
                         call.within(Named("block"), |block| {
-                            call.advance(1, Some(BLOCKS));
+                            blocks.advance(1);
                             block.check()
                         })
                     });
@@ -121,8 +127,9 @@ fn parallel_advances_end_at_their_total() {
         assert_eq!(
             progress,
             Some(Progress {
-                done: BLOCKS,
-                total: Some(BLOCKS)
+                done: BLOCKS as u64,
+                total: Some(BLOCKS as u64),
+                unit: "blocks"
             })
         );
     }

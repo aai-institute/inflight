@@ -38,7 +38,7 @@ Implement `Listen<S>`, where `S` is the algorithm's scope enum, and only the met
 |---|---|---|
 | `hears(&self, level: Level) -> bool` | before an event is built: does this listener take events at `level`? | `false`, it takes none |
 | `event(&self, level: Level, event: &S::Event)` | for each event at a level it `hears` | ignores it |
-| `progress(&self, progress: Progress)` | when a scope reports progress | ignores it |
+| `progress(&self, progress: Progress)` | when a scope's count opens or moves: done, total, unit | ignores it |
 | `converge(&self, convergence: Convergence)` | when a scope reports how close it is | ignores it |
 | `closed(&self, closed: Closed)` | once, when a scope ends | ignores it |
 | `open(&self, scope: &S) -> Opened<'_, S>` | when a scope starts, the call's root included | `Opened::Same` |
@@ -77,7 +77,7 @@ let cap = Rule::new("fill cap", |event: &SolveEvent| {
     matches!(event, SolveEvent::Step { .. }) && seen.fetch_add(1, Relaxed) >= budget
 });
 match solve(&mut blocks, Control::new(&cap, &cap)) {
-    Ok(Outcome::Interrupted { reason, .. }) if reason == cap.interruption() => ..,
+    Err(SolveError::Interrupted(reason)) if reason == cap.interruption() => ..,
     ..
 }
 ```
@@ -196,12 +196,12 @@ impl<S: Reports, L: Listen<S>> Listen<S> for Quiet<L> {
 
 ## Python
 
-`interruptible(py, |signal| ..)` hands the work a `Flag` that a signal raises: pass it as a token. `interruptible_with(py, on_wake, work)` runs `on_wake` on the main thread at every signal check, and `ProgressCallback::report(py)` there hands the call's progress to a Python callable; see the README.
+`interruptible(py, |signal| ..)` hands the work a `Flag` that a signal raises: pass it as a token. `Limits::new(timeout)` is a token that interrupts after `timeout` seconds. See the README.
 
 ## Rules that hold
 
 - **Every method takes `&self` and may be called from several threads at once.** Keep state in atomics or behind a mutex; `Interrupt` and `Listen` require `Sync`.
 - **A token is asked once per safe point.** The first interruption holds for the rest of the call.
 - **`closed` is called once per scope you heard open, last.** It still comes if your neighbour in a pair panics in its `open` or `closed`.
-- **Events one thread reports arrive in the order it reported them.** Events from several threads, into one scope or into scopes running in parallel, interleave and may arrive at once: give an event the identity it needs (a block, a column) to be put in order. Progress through one scope's `advance` is counted in order.
+- **Events one thread reports arrive in the order it reported them.** Events from several threads, into one scope or into scopes running in parallel, interleave and may arrive at once: give an event the identity it needs (a block, a column) to be put in order. One scope's count is reported in order.
 - **A panic in your listener or token** propagates like a panic in the algorithm. If one happens while another panic is already unwinding, inflight swallows the second so that the process does not abort.

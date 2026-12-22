@@ -88,6 +88,7 @@ impl Seen {
         self.slots.push(Progress {
             done: 0,
             total: None,
+            unit: "",
         });
         Slot {
             generation: self.generation,
@@ -290,7 +291,7 @@ impl<S: Reports, F: Push> Listen<S> for Counted<'_, S, F> {
             self.owner.set(self.slot, |seen| {
                 seen.total.map(|total| Progress {
                     done: total,
-                    total: Some(total),
+                    ..seen
                 })
             });
         }

@@ -5,9 +5,9 @@ use std::thread;
 use std::time::Duration;
 
 use pyo3::exceptions::{PyInterruptedError, PyKeyboardInterrupt, PyTimeoutError, PyValueError};
-use pyo3::{Bound, Py, PyAny, PyErr, PyResult, Python};
+use pyo3::{PyErr, PyResult, Python};
 
-use crate::{Deadline, Flag, Interrupt, Interruption, Listen, Opened, Reports, Tally};
+use crate::{Deadline, Flag, Interrupt, Interruption};
 
 /// How long a signal may wait for the main thread to notice it.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
@@ -152,72 +152,5 @@ impl Limits {
 impl Interrupt for Limits {
     fn check(&self) -> ControlFlow<Interruption> {
         self.0.check()
-    }
-}
-
-/// Hands a call's progress to a Python callable as `progress(done, total)`, on the thread that calls [`report`](Self::report): a [`Tally`] it polls.
-///
-/// A reused callback hears each call alone; if calls overlap, only the latest is heard, so give
-/// overlapping calls separate callbacks.
-pub struct ProgressCallback<S> {
-    callback: Option<Py<PyAny>>,
-    tally: Tally<S>,
-}
-
-impl<S: Reports> ProgressCallback<S> {
-    /// The call's own progress; without a callback, it hears nothing.
-    pub fn new(callback: Option<Bound<'_, PyAny>>) -> Self {
-        Self::from_tally(callback, Tally::new())
-    }
-
-    /// Sums selected scopes as [`Tally::summing`] does. Each unknown total contributes
-    /// the scope's current `done` unless [`with_total`](Self::with_total) sets a fixed total.
-    pub fn summing(callback: Option<Bound<'_, PyAny>>, counted: fn(&S) -> bool) -> Self {
-        Self::from_tally(callback, Tally::summing(counted))
-    }
-
-    /// The count `tally` keeps, handed to `callback`; without a callback, it hears nothing.
-    pub fn from_tally(callback: Option<Bound<'_, PyAny>>, tally: Tally<S>) -> Self {
-        Self {
-            callback: callback.map(Bound::unbind),
-            tally,
-        }
-    }
-
-    /// The same listener, handing `total` over as the total in every report, whatever the scopes state (see [`Tally::with_total`]).
-    #[must_use]
-    pub fn with_total(self, total: u64) -> Self {
-        Self {
-            tally: self.tally.with_total(total),
-            ..self
-        }
-    }
-
-    /// Calls the callable if a scope reported since the last report and what it would hand over changed; meant for [`interruptible_with`]'s `on_wake`, on one thread at a time.
-    ///
-    /// # Errors
-    /// The callable's exception.
-    pub fn report(&self, py: Python<'_>) -> PyResult<()> {
-        match (&self.callback, self.tally.poll()) {
-            (Some(callback), Some(now)) => callback.call1(py, now).map(drop),
-            _ => Ok(()),
-        }
-    }
-}
-
-impl<S> std::fmt::Debug for ProgressCallback<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProgressCallback")
-            .field("tally", &self.tally)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<S: Reports> Listen<S> for ProgressCallback<S> {
-    fn open(&self, root: &S) -> Opened<'_, S> {
-        match self.callback {
-            None => Opened::Skip,
-            Some(_) => self.tally.open(root),
-        }
     }
 }

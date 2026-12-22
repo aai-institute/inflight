@@ -43,7 +43,7 @@ fn a_rule_hears_inside_every_scope_by_default_and_its_interruption_holds() {
 #[test]
 fn timings_sum_each_kind_of_scope_under_its_name() {
     let timings = Timings::new();
-    run(Control::new(&(), &timings), CALL, |call| {
+    let _ = run(Control::new(&(), &timings), CALL, |call| {
         for _ in 0..2 {
             call.within(Named("block"), |block| {
                 block.within(Named("run"), |_| Ok::<_, Interruption>(()))
@@ -61,7 +61,7 @@ fn timings_sum_each_kind_of_scope_under_its_name() {
 #[test]
 fn collect_keeps_the_events_it_picks_from_every_scope() {
     let collect = Collect::new(|event: &u64| (event % 2 == 1).then_some(*event));
-    run(Control::new(&(), &collect), CALL, |call| {
+    let _ = run(Control::new(&(), &collect), CALL, |call| {
         call.event(Level::Info, || 1);
         call.within(Named("block"), |block| {
             block.event(Level::Info, || 2);
@@ -81,14 +81,14 @@ fn an_optional_listener_hears_only_when_present() {
         let outcome = run(Control::new(&flag, shown), CALL, |call| {
             call.within(Named("pass"), |pass| {
                 pass.check()?;
-                pass.progress(7, Some(7));
+                pass.count(7, "steps").complete();
                 Ok(7)
             })
         });
         assert_eq!(outcome, Outcome::Completed(7));
         assert_eq!(
             tally.map(|t| t.progress()),
-            verbose.then(|| vec![(7, Some(7))])
+            verbose.then(|| vec![(0, Some(7)), (7, Some(7))])
         );
     }
 }
@@ -187,7 +187,7 @@ fn runtime_lists_ask_each_rule_once_and_tell_each_listener_once() {
     let (x, y) = (AsOne::default(), AsOne::default());
     let rules = Rules(vec![Box::new(&a), Box::new(&b)]);
     let many = Many(vec![Box::new(&x), Box::new(Wrap(&y))]);
-    run(Control::new(&rules, &many), CALL, |call| {
+    let _ = run(Control::new(&rules, &many), CALL, |call| {
         call.within(Named("p"), |p| p.within(Named("q"), |q| q.check()))
     });
     drop((rules, many));
@@ -246,10 +246,11 @@ impl Listen<Named> for PanicsAtTwo {
 #[test]
 fn a_progress_panic_keeps_the_count() {
     let counts = PanicsAtTwo(AtomicU64::new(0));
-    run(Control::new(&(), &counts), CALL, |call| {
-        call.advance(1, None);
-        let _ = catch_unwind(AssertUnwindSafe(|| call.advance(1, None)));
-        call.advance(1, None);
+    let _ = run(Control::new(&(), &counts), CALL, |call| {
+        let steps = call.count(None, "steps");
+        steps.advance(1);
+        let _ = catch_unwind(AssertUnwindSafe(|| steps.advance(1)));
+        steps.advance(1);
         Ok(())
     });
     assert_eq!(counts.0.load(Ordering::Relaxed), 3);

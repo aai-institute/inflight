@@ -19,11 +19,11 @@ mod tally;
 pub use controls::{Control, Deadline, Flag, Interrupt};
 pub use listeners::{Collect, Rule, Timings};
 pub use observe::{
-    hear, run, run_fallible, try_run, Closed, Convergence, Ended, Level, Listen, Opened, Progress,
-    Reports, Scope, Target, Within, Work,
+    hear, run, run_fallible, try_run, Closed, Convergence, Ended, Level, Listen, Nests, Opened,
+    Progress, Reports, Scope, Target, Work,
 };
 #[cfg(feature = "pyo3")]
-pub use python::{interruptible, interruptible_with, Limits, ProgressCallback};
+pub use python::{interruptible, interruptible_with, Limits};
 pub use tally::{Count, Polled, Tally};
 
 /// Why a call was interrupted.
@@ -100,6 +100,7 @@ impl<E> Interrupting for Halt<E> {
 }
 
 /// What a call that may be interrupted returns.
+#[must_use = "the call may have been interrupted"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome<R, S = ()> {
     /// Ran to the end.
