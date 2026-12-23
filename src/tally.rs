@@ -1,8 +1,6 @@
 //! One count over a call: its own progress, or the summed progress of the scopes a caller picks.
 
-use std::sync::Mutex;
-
-use crate::observe::{lock, Closed, Ended, Listen, Opened, Progress, Reports};
+use crate::observe::{Closed, Ended, Listen, Opened, Progress, Relay, Reports};
 
 /// What a [`Tally`] hands over: `(done, total)`, the total as its counting mode computes it, and
 /// `None` while a call's own progress states none.
@@ -12,16 +10,15 @@ pub type Count = (u64, Option<u64>);
 /// without one, polled with [`poll`](Self::poll). It hands over only a count that moved: `done` only grows
 /// while the scopes it sums do, and a count it repeats is skipped.
 ///
-/// A reused tally hears each call alone; if calls overlap, only the latest is heard, so give
-/// overlapping calls separate tallies.
+/// A reused tally hears each call alone; if calls overlap, only the latest is heard, its last count
+/// maybe after it returns, so give overlapping calls separate tallies.
 pub struct Tally<S, F = Polled> {
     // Which scopes add up; `None` counts the call's own progress.
     counted: Option<fn(&S) -> bool>,
     // The total stated up front, else the scopes' own.
     total: Option<u64>,
-    // Called under the lock, so the counts it is handed arrive in order.
     push: F,
-    seen: Mutex<Seen>,
+    seen: Relay<Seen>,
 }
 
 /// A [`Tally`] with no closure, which [`poll`](Tally::poll) reads instead.
@@ -121,7 +118,7 @@ impl<S: Reports> Tally<S> {
             counted: None,
             total: None,
             push: Polled,
-            seen: Mutex::new(Seen::default()),
+            seen: Relay::default(),
         }
     }
 
@@ -150,12 +147,12 @@ impl<S: Reports> Tally<S> {
     /// let _ = tally.poll();
     /// ```
     pub fn poll(&self) -> Option<Count> {
-        lock(&self.seen).take(self.counted.is_some(), self.total)
+        self.take(&mut self.seen.lock().state)
     }
 
     /// The same tally, handing each count that moved to `push` on the thread that reports it:
-    /// possibly a worker thread. The tally holds its lock to preserve order. Keep the closure
-    /// cheap and avoid reporting back into the same tally, which would deadlock.
+    /// possibly a worker thread. It hears counts in order and one at a time, the latest each time:
+    /// what other threads report while it runs, it hears next, as one count. It may use rayon.
     #[must_use]
     pub fn on_progress<F: Fn(u64, Option<u64>) + Sync>(self, push: F) -> Tally<S, F> {
         Tally {
@@ -186,23 +183,29 @@ impl<S: Reports, F> Tally<S, F> {
         }
     }
 
+    fn take(&self, seen: &mut Seen) -> Option<Count> {
+        seen.take(self.counted.is_some(), self.total)
+    }
+
     // A slot's progress, from what it holds; a slot a later call cleared is gone.
     fn set(&self, slot: Slot, progress: impl FnOnce(Progress) -> Option<Progress>)
     where
         F: Push,
     {
-        let mut seen = lock(&self.seen);
-        if slot.generation != seen.generation {
-            return;
-        }
-        if let Some(progress) = progress(seen.slots[slot.index]) {
-            seen.slots[slot.index] = progress;
-            seen.moved = true;
-            if F::PUSHES {
-                if let Some((done, total)) = seen.take(self.counted.is_some(), self.total) {
-                    self.push.push(done, total);
-                }
+        let change = |seen: &mut Seen| {
+            if slot.generation != seen.generation {
+                return;
             }
+            if let Some(progress) = progress(seen.slots[slot.index]) {
+                seen.slots[slot.index] = progress;
+                seen.moved = true;
+            }
+        };
+        if F::PUSHES {
+            let push = |(done, total)| self.push.push(done, total);
+            self.seen.hand_over(change, |seen| self.take(seen), push);
+        } else {
+            change(&mut self.seen.lock().state);
         }
     }
 
@@ -213,7 +216,7 @@ impl<S: Reports, F> Tally<S, F> {
     {
         match self.counted {
             Some(counted) if counted(scope) => {
-                let mut seen = lock(&self.seen);
+                let seen = &mut self.seen.lock().state;
                 if generation != seen.generation {
                     return Opened::Skip;
                 }
@@ -245,7 +248,7 @@ impl<S: Reports, F: Push> Listen<S> for Tally<S, F> {
     fn open(&self, _root: &S) -> Opened<'_, S> {
         // A new call: nothing of the last one is handed over, and what it reports is handed over
         // even if the last call ended on the same numbers.
-        let mut seen = lock(&self.seen);
+        let seen = &mut self.seen.lock().state;
         let generation = seen.begin_call();
         match self.counted {
             None => Opened::With(Box::new(Counted {

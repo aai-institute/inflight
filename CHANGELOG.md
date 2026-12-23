@@ -15,12 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the `pyo3` feature takes pyo3 0.30, which drops Python 3.8. An extension module moves to pyo3 0.30 with it.
 - `by_packs` is up to 1.7× faster on blocks of 10,000 rows and more, and copies faer, ndarray and nalgebra matrices without a staging column.
 - More blocks run in place: `ColumnMajor` data of one row or one column, library matrices laid out as a pack, and a lone contiguous column of an nalgebra matrix. A kernel that fails there may leave the block partly changed.
 
 ### Removed
 
 - **Breaking:** `Layout`, `MatrixMut::layout_mut` and `MatrixMut::column_mut`. Delete both methods from a `MatrixMut` of your own; its columns are then copied. To run in place, pass a `PackMut`, `ColumnMajor`, `Columns` or a library's view instead.
+
+### Fixed
+
+- A `Listen::progress`, or a closure given to `Tally::on_progress`, may use rayon; it could deadlock the call it hears. Other threads no longer wait for it, so a slow one may skip counts, but never the last (#132).
 
 ## [0.8.1] - 2026-12-22
 
