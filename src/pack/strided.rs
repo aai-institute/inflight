@@ -68,12 +68,46 @@ impl<'a, T> Layout<'a, T> {
             false => Self::Opaque,
         }
     }
+
+    #[cfg(feature = "faer")]
+    pub(super) fn of_faer(block: faer::MatMut<'a, T>) -> Self {
+        let shape = [block.nrows(), block.ncols()];
+        let strides = [block.row_stride(), block.col_stride()];
+        // SAFETY: a `MatMut` borrows its entries for `'a`, alone.
+        unsafe { Self::at_strides(block.as_ptr_mut(), shape, strides) }
+    }
+
+    #[cfg(feature = "ndarray")]
+    pub(super) fn of_ndarray(mut block: ndarray::ArrayViewMut2<'a, T>) -> Self {
+        let shape = [block.nrows(), block.ncols()];
+        let strides = [0, 1].map(|axis| block.stride_of(ndarray::Axis(axis)));
+        // SAFETY: a mutable view borrows its entries for `'a`, alone.
+        unsafe { Self::at_strides(block.as_mut_ptr(), shape, strides) }
+    }
+
+    #[cfg(feature = "nalgebra")]
+    pub(super) fn of_nalgebra<R, C, S>(block: &'a mut nalgebra::Matrix<T, R, C, S>) -> Self
+    where
+        R: nalgebra::Dim,
+        C: nalgebra::Dim,
+        S: nalgebra::RawStorageMut<T, R, C>,
+    {
+        let (row, column) = block.data.strides();
+        let shape = [block.nrows(), block.ncols()];
+        let strides = [
+            nalgebra::Dim::value(&row) as isize,
+            nalgebra::Dim::value(&column) as isize,
+        ];
+        // SAFETY: a storage borrowed mutably reaches its entries, at its strides, for `'a`;
+        // strides that would reach one twice make it opaque.
+        unsafe { Self::at_strides(block.data.ptr_mut(), shape, strides) }
+    }
 }
 
 impl<'a, T> Strided<'a, T> {
     /// Whether each column's entries are contiguous.
     pub(super) fn has_columns(&self) -> bool {
-        self.strides[0] == 1 || self.shape[0] == 1
+        self.strides[0] == 1
     }
 
     /// Whether it is a pack: contiguous rows, one after another.
@@ -156,46 +190,6 @@ impl<'a, T> From<PackMut<'a, T>> for Strided<'a, T> {
             data: pack.data.as_mut_ptr(),
             _data: PhantomData,
         }
-    }
-}
-
-#[cfg(feature = "faer")]
-impl<'a, T> Layout<'a, T> {
-    pub(super) fn of_faer(block: faer::MatMut<'a, T>) -> Self {
-        let shape = [block.nrows(), block.ncols()];
-        let strides = [block.row_stride(), block.col_stride()];
-        // SAFETY: a `MatMut` borrows its entries for `'a`, alone.
-        unsafe { Self::at_strides(block.as_ptr_mut(), shape, strides) }
-    }
-}
-
-#[cfg(feature = "ndarray")]
-impl<'a, T> Layout<'a, T> {
-    pub(super) fn of_ndarray(block: &'a mut ndarray::ArrayRef2<T>) -> Self {
-        let shape = [block.nrows(), block.ncols()];
-        let strides = [0, 1].map(|axis| block.stride_of(ndarray::Axis(axis)));
-        // SAFETY: an array borrowed mutably reaches its entries alone, for `'a`.
-        unsafe { Self::at_strides(block.as_mut_ptr(), shape, strides) }
-    }
-}
-
-#[cfg(feature = "nalgebra")]
-impl<'a, T> Layout<'a, T> {
-    pub(super) fn of_nalgebra<R, C, S>(block: &'a mut nalgebra::Matrix<T, R, C, S>) -> Self
-    where
-        R: nalgebra::Dim,
-        C: nalgebra::Dim,
-        S: nalgebra::RawStorageMut<T, R, C>,
-    {
-        let (row, column) = block.data.strides();
-        let shape = [block.nrows(), block.ncols()];
-        let strides = [
-            nalgebra::Dim::value(&row) as isize,
-            nalgebra::Dim::value(&column) as isize,
-        ];
-        // SAFETY: a storage borrowed mutably reaches its entries, at its strides, for `'a`;
-        // strides that would reach one twice make it opaque.
-        unsafe { Self::at_strides(block.data.ptr_mut(), shape, strides) }
     }
 }
 

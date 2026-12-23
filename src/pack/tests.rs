@@ -114,55 +114,32 @@ fn scratch_covers_every_width_the_plan_runs() {
     ran.unwrap();
 }
 
+/// `block`, filled column by column, comes to what its columns do alone, however it is packed.
+fn check<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
+    let (rows, count) = (block.rows(), block.columns());
+    let filled = columns(rows, count);
+    for packing in PACKINGS.into_iter().flat_map(|p| [p, p.up_to(12)]) {
+        (filled.iter().enumerate()).for_each(|(c, from)| block.write_column(c, from));
+        run(block, packing);
+        let mut got = vec![vec![0.0; rows]; count];
+        (got.iter_mut().enumerate()).for_each(|(c, to)| block.read_column(c, to));
+        assert_eq!(got, expected(&filled), "{rows} by {count}, {packing:?}");
+    }
+}
+
 #[test]
 fn every_layout_gives_each_column_what_it_gets_alone() {
     // In one pass over the rows, and in several.
-    let cases = [1, 2, 7, 9, 20]
-        .map(|n| (5, n))
-        .into_iter()
-        .chain([(ONE_PASS + PASS + 3, 15)]);
-    for ((rows, count), packing) in cases.flat_map(|n| PACKINGS.map(|p| (n, p))) {
-        let mut slices = columns(rows, count);
-        let want = expected(&slices);
-        run(&mut Columns::new(&mut slices).unwrap(), packing);
-        assert_eq!(slices, want, "Columns, {rows} by {count}, {packing:?}");
-
-        let mut data: Vec<f64> = columns(rows, count).concat();
-        run(&mut ColumnMajor::new(&mut data, rows).unwrap(), packing);
-        assert_eq!(
-            data,
-            want.concat(),
-            "ColumnMajor, {rows} by {count}, {packing:?}"
-        );
-
-        let mut data: Vec<f64> = columns(rows, count).concat();
-        run(
-            &mut Opaque(ColumnMajor::new(&mut data, rows).unwrap()),
-            packing,
-        );
-        assert_eq!(
-            data,
-            want.concat(),
-            "Opaque, {rows} by {count}, {packing:?}"
-        );
+    let short = [1, 2, 7, 9, 20].map(|count| (5, count));
+    for (rows, count) in short.into_iter().chain([(ONE_PASS + PASS + 3, 15)]) {
+        check(&mut Columns::new(&mut columns(rows, count)).unwrap());
+        let mut data = vec![0.0; rows * count];
+        check(&mut ColumnMajor::new(&mut data, rows).unwrap());
+        check(&mut Opaque(ColumnMajor::new(&mut data, rows).unwrap()));
     }
-    let mut rows: Vec<[f64; 3]> = (0..5)
-        .map(|i| [i as f64, (100 + i) as f64, (200 + i) as f64])
-        .collect();
-    run(&mut rows[..], Packing::exact());
-    let want = expected(&columns(5, 3));
-    assert!((0..3).all(|c| rows.iter().map(|r| r[c]).eq(want[c].iter().copied())));
-
-    // Wider than a pack: copied in row chunks.
-    let mut wide: Vec<[f64; 12]> = (0..5)
-        .map(|i| std::array::from_fn(|c| (c * 100 + i) as f64))
-        .collect();
-    let mut in_place = wide.clone();
-    run(&mut wide[..], Packing::padded());
-    run(&mut in_place[..], Packing::exact().up_to(12));
-    let want = expected(&columns(5, 12));
-    assert!((0..12).all(|c| wide.iter().map(|r| r[c]).eq(want[c].iter().copied())));
-    assert_eq!(in_place, wide);
+    // One pack, and one wider than a pack: copied in row chunks.
+    check(&mut [[0.0; 3]; 5][..]);
+    check(&mut [[0.0; 12]; 5][..]);
 }
 
 /// An empty stack at an address no `f64` can sit at, whatever `buffer`'s own (16 bytes at least).
@@ -186,8 +163,8 @@ fn zero_cells_ask_no_alignment() {
         assert_eq!(bound, StackReq::EMPTY, "{packing:?}");
     }
     let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 16];
-    for packing in PACKINGS {
-        // A column alone needs no cell; no rows need none either.
+    for packing in PACKINGS.into_iter().flat_map(|p| [p, p.up_to(2)]) {
+        // A column alone needs no cell, even where a copied one is padded; no rows need none either.
         let mut data = columns(5, 1).concat();
         let mut one = ColumnMajor::new(&mut data, 5).unwrap();
         by_packs(&mut one, packing, unaligned_empty(&mut buffer), kernel).unwrap();
@@ -315,21 +292,20 @@ fn no_rows_run_no_kernel_in_any_layout() {
 }
 
 #[test]
-fn a_block_of_one_column_runs_in_place_whatever_the_packing() {
-    // Padded to two, a copied column rides with a spare one; a block that is a pack does not.
-    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 16];
-    for packing in PACKINGS.into_iter().flat_map(|p| [p, p.up_to(2)]) {
-        let alone = |pack: PackMut<'_, f64>, _: &mut MemStack| match pack.width() {
-            1 => Ok(()),
-            width => Err(width),
+fn a_failing_column_of_a_wider_pack_is_not_written() {
+    for rows in [1, 2] {
+        let mut data = vec![1.0; rows * 3];
+        let need = PackMut::<f64>::by_column_scratch(3, rows, StackReq::EMPTY);
+        let mut buffer = MemBuffer::new(need);
+        let fails = |column: &mut [f64], _: &mut MemStack| {
+            column.fill(9.0);
+            Err(())
         };
-        by_packs(
-            &mut [1.0; 5][..],
-            packing,
-            unaligned_empty(&mut buffer),
-            alone,
-        )
-        .unwrap();
+        let ran = PackMut::new(&mut data, 3).by_column(MemStack::new(&mut buffer), fails);
+        assert!(
+            ran.is_err() && data.iter().all(|&v| v == 1.0),
+            "{rows} rows"
+        );
     }
 }
 
@@ -389,17 +365,6 @@ macro_rules! library_blocks {
 #[cfg(any(feature = "faer", feature = "ndarray", feature = "nalgebra"))]
 #[test]
 fn library_blocks_give_each_column_what_it_gets_alone() {
-    fn check<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
-        let (rows, count) = (block.rows(), block.columns());
-        let filled = columns(rows, count);
-        for packing in PACKINGS {
-            (filled.iter().enumerate()).for_each(|(c, from)| block.write_column(c, from));
-            run(block, packing);
-            let mut got = vec![vec![0.0; rows]; count];
-            (got.iter_mut().enumerate()).for_each(|(c, to)| block.read_column(c, to));
-            assert_eq!(got, expected(&filled), "{rows} by {count}, {packing:?}");
-        }
-    }
     library_blocks!(check);
 }
 

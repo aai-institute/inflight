@@ -3,9 +3,9 @@
 //! An `ArrayD` converts with `into_dimensionality::<Ix2>()`. ndarray's inherent `rows`, `columns`
 //! and `column_mut` shadow the trait's: call `MatrixMut::rows(&*a)`.
 
-use ndarray::{ArrayRef1, ArrayRef2, Zip};
+use ndarray::{ArrayRef1, ArrayRef2, Axis, Zip};
 
-use super::{Layout, MatrixMut, PackMut};
+use super::{Layout, MatrixMut};
 
 impl<T: Copy> MatrixMut<T> for ArrayRef2<T> {
     fn rows(&self) -> usize {
@@ -25,7 +25,7 @@ impl<T: Copy> MatrixMut<T> for ArrayRef2<T> {
             .for_each(|to, &from| *to = from);
     }
     fn layout_mut(&mut self) -> Layout<'_, T> {
-        Layout::of_ndarray(self)
+        Layout::of_ndarray(self.view_mut())
     }
 }
 
@@ -45,9 +45,6 @@ impl<T: Copy> MatrixMut<T> for ArrayRef1<T> {
         Zip::from(self).and(from).for_each(|to, &from| *to = from);
     }
     fn layout_mut(&mut self) -> Layout<'_, T> {
-        match self.as_slice_mut() {
-            Some(column) => Layout::Strided(PackMut::new(column, 1).into()),
-            None => Layout::Opaque,
-        }
+        Layout::of_ndarray(self.view_mut().insert_axis(Axis(1)))
     }
 }
