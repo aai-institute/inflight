@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the `pyo3` feature takes pyo3 0.30, which drops Python 3.8. An extension module moves to pyo3 0.30 with it.
 - A block that is a pack as it stands runs in place, whatever holds it: `ColumnMajor` data of one row or one column, or a faer, ndarray or nalgebra matrix of one contiguous column or of contiguous rows. `Packing::padded` adds no spare column to it, and a kernel that fails may leave it partly changed. So may one that fails on a column alone of an nalgebra matrix, which now runs in place where it is contiguous, as faer's and ndarray's did.
 - `by_packs` copies faer's, ndarray's and nalgebra's matrices straight from their entries, without a column of scratch in between unless their rows and columns interleave, and copies packs of more than 1,024 rows in passes of 256, faster where a pack does not fit in cache.
 
