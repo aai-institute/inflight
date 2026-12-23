@@ -303,6 +303,28 @@ fn a_failing_pack_ends_the_split_and_is_not_written() {
     assert_eq!((result, ran, y), (Err(()), 2, [1.0, 1.0, 0.0, 0.0, 0.0]));
 }
 
+/// Sized once for a wide pack, a stack serves every narrower one, whatever each width's kernel
+/// takes: here one column alone takes the most, but less than a column of the packs.
+#[test]
+fn a_stack_for_a_wide_pack_serves_every_narrower_one() {
+    let need = |width: usize| StackReq::new::<f64>(if width == 1 { 100 } else { 1 });
+    for packing in PACKINGS {
+        for sized in 9..=33 {
+            let scratch = Pack::<f64>::by_packs_scratch(sized, 70, 40, packing, need);
+            let mut buffer = MemBuffer::new(scratch);
+            for width in 1..=sized {
+                let (x, mut y) = (vec![1.0; 70 * width], vec![0.0; 40 * width]);
+                let (x, y) = (Pack::new(&x, width), PackMut::new(&mut y, width));
+                let ran = x.by_packs(y, packing, MemStack::new(&mut buffer), |x, _, stack| {
+                    assert!(stack.can_hold(need(x.width())), "{width} on {sized}'s");
+                    Ok::<(), ()>(())
+                });
+                ran.unwrap();
+            }
+        }
+    }
+}
+
 /// Five rows into three, on a stack of just its scratch: each column gets what it gets alone, and a
 /// spare one comes in zero.
 #[test]

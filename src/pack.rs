@@ -130,7 +130,8 @@ impl<'a, T> Pack<'a, T> {
         }
     }
     /// What [`by_packs`](Self::by_packs) takes from its stack for `width` columns of `n_in` rows
-    /// into `n_out`, `kernel(width)` being what the kernel takes for a pack of `width`.
+    /// into `n_out`, `kernel(width)` being what the kernel takes for a pack of `width`. Above
+    /// `packing`'s widest pack it is enough for any fewer columns too.
     pub fn by_packs_scratch(
         width: usize,
         n_in: usize,
@@ -141,9 +142,10 @@ impl<'a, T> Pack<'a, T> {
         if width <= packing.max_width {
             return kernel(width);
         }
-        let [first, last] = widths(packing.packs(width));
-        let side = |rows: usize| StackReq::new::<T>(rows.saturating_mul(first.max(last)));
-        let kernels = kernel(first).or(kernel(last));
+        // Not this plan's widest: split evenly, 17 columns are packs of up to 6, and 16 are of 8.
+        let widest = packing.max_width;
+        let side = |rows: usize| StackReq::new::<T>(rows.saturating_mul(widest));
+        let kernels = (1..=widest).map(kernel).fold(StackReq::EMPTY, StackReq::or);
         side(n_in).and(side(n_out)).and(kernels)
     }
 }
@@ -180,7 +182,8 @@ impl<T: Copy> Pack<'_, T> {
 impl<T: Copy + Default> Pack<'_, T> {
     /// `kernel` on every column, from these into `y`'s, which may have other rows: on both packs as
     /// they are up to `packing`'s widest, else on packs split as `packing`, each copied out and
-    /// back on `stack`. [`by_packs`] does so in place.
+    /// back on `stack`. [`by_packs`] does so in place, but skips a block without rows; here `kernel`
+    /// runs on one, as an output has entries to write even where the input has none.
     ///
     /// `kernel` writes every entry of its output and reads none first: it comes in holding
     /// anything. Spare columns of a padded pack come in zero and are dropped. An error stops at its
