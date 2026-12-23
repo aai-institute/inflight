@@ -59,6 +59,18 @@ fn counts_from_many_threads_arrive_in_order_and_end_at_the_total() {
     assert_eq!(heard.last(), Some(&4000));
 }
 
+#[cfg(feature = "rayon")]
+#[test]
+fn a_closure_that_uses_rayon_finishes_and_hears_every_count_once() {
+    let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let hears = std::sync::Arc::clone(&heard);
+    common::count_a_step_inside_a_callback(Tally::new().on_progress(move |done, _| {
+        hears.lock().unwrap().push(done);
+        rayon::yield_now();
+    }));
+    assert_eq!(*heard.lock().unwrap(), [0, 1, 2]);
+}
+
 #[test]
 fn a_poll_hands_over_only_a_count_that_moved() {
     let tally = Tally::summing(counted).with_total(10);

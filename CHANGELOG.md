@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `Layout`, `MatrixMut::layout_mut` and `MatrixMut::column_mut`: only this crate's blocks say where their entries are. A type of your own drops both methods and is copied column by column; to run in place or at once, pass its data as a `PackMut`, `ColumnMajor` or `Columns`, or as a view of a supported library.
 
+### Fixed
+
+- A `Listen::progress`, or a closure given to `Tally::on_progress`, may use rayon; it could deadlock the call it hears. Other threads no longer wait for it, so a slow one may skip counts, but never the last (#132).
+
 ## [0.8.1] - 2026-12-22
 
 ### Fixed

@@ -304,3 +304,27 @@ impl<S: Reports> Listen<S> for AsOne {
         self.closes.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+/// Two steps of a count on a rayon pool of one thread, the second a task still waiting as the first
+/// is heard: a callback that yields to rayon runs it on the thread it was called on, as any wait of
+/// its own parallel work may. Panics if the call has not ended after ten seconds.
+#[cfg(feature = "rayon")]
+pub fn count_a_step_inside_a_callback(listener: impl Listen<Named> + Send + 'static) {
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+        pool.unwrap().install(|| {
+            let _ = inflight::run(inflight::Control::listening(&listener), CALL, |call| {
+                let steps = call.count(2, "steps");
+                rayon::scope(|tasks| {
+                    tasks.spawn(|_| steps.advance(1));
+                    steps.advance(1);
+                });
+                Ok::<_, Interruption>(())
+            });
+        });
+        let _ = done.send(());
+    });
+    let ended = ended.recv_timeout(std::time::Duration::from_secs(10));
+    ended.expect("the call hangs in its callback, or panicked");
+}
