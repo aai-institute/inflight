@@ -387,3 +387,40 @@ fn a_progress_that_uses_rayon_finishes_and_hears_every_count_once() {
     common::count_a_step_inside_a_callback(Yields(std::sync::Arc::clone(&heard)));
     assert_eq!(*heard.lock().unwrap(), [0, 1, 2]);
 }
+
+// A listener that panics at the first step, once a second one was counted while it ran.
+struct PanicsAtTheFirstStep {
+    heard: Mutex<Vec<u64>>,
+    turns: std::sync::Barrier,
+}
+
+impl Listen<Named> for PanicsAtTheFirstStep {
+    fn progress(&self, progress: Progress) {
+        self.heard.lock().unwrap().push(progress.done);
+        if progress.done == 1 {
+            self.turns.wait();
+            self.turns.wait();
+            panic!("the listener fails");
+        }
+    }
+}
+
+#[test]
+fn a_count_left_to_a_progress_that_panics_is_heard() {
+    let listener = PanicsAtTheFirstStep {
+        heard: Mutex::default(),
+        turns: std::sync::Barrier::new(2),
+    };
+    let _ = inflight::run(Control::listening(&listener), CALL, |call| {
+        let steps = call.count(2, "steps");
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| steps.advance(1));
+            listener.turns.wait();
+            steps.advance(1);
+            listener.turns.wait();
+            assert!(first.join().is_err(), "the panic reaches its reporter");
+        });
+        Ok::<_, Interruption>(())
+    });
+    assert_eq!(*listener.heard.lock().unwrap(), [0, 1, 2]);
+}

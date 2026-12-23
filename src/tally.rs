@@ -10,8 +10,8 @@ pub type Count = (u64, Option<u64>);
 /// without one, polled with [`poll`](Self::poll). It hands over only a count that moved: `done` only grows
 /// while the scopes it sums do, and a count it repeats is skipped.
 ///
-/// A reused tally hears each call alone; if calls overlap, only the latest is heard, so give
-/// overlapping calls separate tallies.
+/// A reused tally hears each call alone; if calls overlap, only the latest is heard, its last count
+/// maybe after it returns, so give overlapping calls separate tallies.
 pub struct Tally<S, F = Polled> {
     // Which scopes add up; `None` counts the call's own progress.
     counted: Option<fn(&S) -> bool>,

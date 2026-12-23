@@ -1036,7 +1036,8 @@ impl<T> Relay<T> {
     }
 
     /// Changes the state, then gives what `take` finds in it until it finds nothing, unless another
-    /// thread, or a caller further up this one, is at it already and will find the change.
+    /// thread, or a caller further up this one, is at it already and will find the change. A panic
+    /// in `give` resumes once nothing is left, as no one else gives what others left meanwhile.
     pub(crate) fn hand_over<V>(
         &self,
         change: impl FnOnce(&mut T),
@@ -1048,16 +1049,19 @@ impl<T> Relay<T> {
         if relayed.handing {
             return;
         }
+        relayed.handing = true;
+        let mut panicked = None;
         while let Some(value) = take(&mut relayed.state) {
-            relayed.handing = true;
             drop(relayed);
-            let given = panic::catch_unwind(AssertUnwindSafe(|| give(value)));
-            relayed = self.lock();
-            relayed.handing = false;
-            if let Err(panic) = given {
-                drop(relayed);
-                panic::resume_unwind(panic);
+            if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| give(value))) {
+                panicked.get_or_insert(panic);
             }
+            relayed = self.lock();
+        }
+        relayed.handing = false;
+        drop(relayed);
+        if let Some(panic) = panicked {
+            panic::resume_unwind(panic);
         }
     }
 }
