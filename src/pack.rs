@@ -183,8 +183,10 @@ impl<T: Copy + Default> Pack<'_, T> {
     /// back on `stack`. [`by_packs`] does so in place.
     ///
     /// `kernel` writes every entry of its output and reads none first: it comes in holding
-    /// anything. An error stops at its pack: those before it are written, its own only when nothing
-    /// was split. `stack` holds at least [`by_packs_scratch`](Self::by_packs_scratch).
+    /// anything. Spare columns of a padded pack come in zero and are dropped. An error stops at its
+    /// pack: those before it are written, its own not, unless nothing was split and `kernel` wrote
+    /// to it. `stack` holds at least [`by_packs_scratch`](Self::by_packs_scratch). Panics unless
+    /// `y` is as wide.
     pub fn by_packs<E>(
         self,
         mut y: PackMut<'_, T>,
@@ -204,8 +206,10 @@ impl<T: Copy + Default> Pack<'_, T> {
             let from = &mut from[..self.rows() * width];
             let to = &mut to[..y.rows() * width];
             copy_columns((self, column), (PackMut::new(from, width), 0), filled);
-            let rows = from.chunks_exact_mut(width);
-            rows.for_each(|row| row[filled..].fill(T::default()));
+            if filled < width {
+                let rows = from.chunks_exact_mut(width);
+                rows.for_each(|row| row[filled..].fill(T::default()));
+            }
             kernel(Pack::new(from, width), PackMut::new(to, width), stack)?;
             copy_columns((Pack::new(to, width), 0), (y.rb_mut(), column), filled);
             column += filled;

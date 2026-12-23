@@ -282,6 +282,27 @@ fn a_failing_column_of_a_wider_pack_is_not_written(#[values(1, 2)] rows: usize) 
     assert_eq!(data, vec![1.0; rows * 3]);
 }
 
+#[test]
+fn a_failing_pack_ends_the_split_and_is_not_written() {
+    let (x, mut y) = ([1.0; 5], [0.0; 5]);
+    let packing = Packing::exact().up_to(2);
+    let need = Pack::<f64>::by_packs_scratch(5, 1, 1, packing, |_| StackReq::EMPTY);
+    let mut buffer = MemBuffer::new(need);
+    let mut ran = 0;
+    let fails_second = |x: Pack<f64>, y: PackMut<f64>, _: &mut MemStack| {
+        ran += 1;
+        y.into_flat().copy_from_slice(x.as_flat());
+        if ran == 2 {
+            Err(())
+        } else {
+            Ok(())
+        }
+    };
+    let stack = MemStack::new(&mut buffer);
+    let result = Pack::new(&x, 5).by_packs(PackMut::new(&mut y, 5), packing, stack, fails_second);
+    assert_eq!((result, ran, y), (Err(()), 2, [1.0, 1.0, 0.0, 0.0, 0.0]));
+}
+
 /// Five rows into three, on a stack of just its scratch: each column gets what it gets alone, and a
 /// spare one comes in zero.
 #[test]
