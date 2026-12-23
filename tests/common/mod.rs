@@ -310,19 +310,25 @@ impl<S: Reports> Listen<S> for AsOne {
 /// its own parallel work may. Panics if the call has not ended after ten seconds.
 #[cfg(feature = "rayon")]
 pub fn count_a_step_inside_a_callback(listener: impl Listen<Named> + Send + 'static) {
+    on_a_pool_of_one(move || {
+        let _ = inflight::run(inflight::Control::listening(&listener), CALL, |call| {
+            let steps = call.count(2, "steps");
+            rayon::scope(|tasks| {
+                tasks.spawn(|_| steps.advance(1));
+                steps.advance(1);
+            });
+            Ok::<_, Interruption>(())
+        });
+    });
+}
+
+/// Runs `call` on a rayon pool of one thread. Panics if it has not ended after ten seconds.
+#[cfg(feature = "rayon")]
+pub fn on_a_pool_of_one(call: impl FnOnce() + Send + 'static) {
     let (done, ended) = mpsc::channel();
     std::thread::spawn(move || {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
-        pool.unwrap().install(|| {
-            let _ = inflight::run(inflight::Control::listening(&listener), CALL, |call| {
-                let steps = call.count(2, "steps");
-                rayon::scope(|tasks| {
-                    tasks.spawn(|_| steps.advance(1));
-                    steps.advance(1);
-                });
-                Ok::<_, Interruption>(())
-            });
-        });
+        pool.unwrap().install(call);
         let _ = done.send(());
     });
     let ended = ended.recv_timeout(std::time::Duration::from_secs(10));

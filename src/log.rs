@@ -6,13 +6,16 @@
 //! on another thread, or beside a sibling still open, is held and written whole when it closes,
 //! after that sibling. What the parent itself reports meanwhile may land between a sibling's lines.
 
+use std::collections::VecDeque;
 use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-use crate::observe::{lock, Closed, Convergence, Ended, Level, Listen, Opened, Progress, Reports};
+use crate::observe::{
+    lock, Closed, Convergence, Ended, Level, Listen, Opened, Progress, Relay, Reports,
+};
 
 #[cfg(feature = "tracing")]
 mod spans;
@@ -133,13 +136,17 @@ pub enum Bar {
 }
 
 /// Where a log's lines and rows go: a Python logger and its console. Lines come one at a time, rows
-/// from several threads at once. It reports nothing back into the call and waits for no thread that
-/// does.
+/// from several threads at once. It may use rayon, but reports nothing back into the call.
 pub trait Sink: Send + Sync {
-    /// One line, in the order the log decided.
+    /// One line, in the order the log decided. All come before the call returns.
+    ///
+    /// One thread at a time hands lines over: its own, and those others report meanwhile, which
+    /// queue up without limit while their threads go on. So a slow sink holds one thread up, and
+    /// a panic unwinds through that thread, once the queue is empty, whichever reported the line.
     fn record(&self, record: Record);
     /// A row's change, from whichever thread reports it; `id` is the row's alone, among
-    /// every row of the process.
+    /// every row of the process. Rows do not queue: one may open, and even close, before its
+    /// scope's opening line comes.
     fn bar(&self, _id: u64, _bar: Bar) {}
 }
 
@@ -211,8 +218,8 @@ struct Core<'k> {
     threshold: Level,
     bars: bool,
     began: Instant,
-    // Held while one record or a held scope's whole block goes to the sink.
-    writing: Mutex<()>,
+    // On their way to the sink, in the order it gets them.
+    queue: Relay<VecDeque<Record>>,
 }
 
 impl<'k> Core<'k> {
@@ -222,13 +229,19 @@ impl<'k> Core<'k> {
             threshold,
             bars: bars && threshold >= Level::Info,
             began: Instant::now(),
-            writing: Mutex::new(()),
+            queue: Relay::default(),
         })
     }
 
     fn write(&self, records: impl IntoIterator<Item = Record>) {
-        let _writing = lock(&self.writing);
-        records.into_iter().for_each(|r| self.sink.record(r));
+        self.queue.lock().state.extend(records);
+    }
+
+    // Gives the sink what is queued. Called with no lock held: the sink may wait on rayon, which may
+    // run a task of the call on this thread.
+    fn send(&self) {
+        let record = |record| self.sink.record(record);
+        self.queue.hand_over(|_| {}, VecDeque::pop_front, record);
     }
 }
 
@@ -328,6 +341,7 @@ impl<'k> Node<'k> {
             None => parent.direct_child_closed(),
             Some(held) => parent.adopt(std::mem::take(&mut *lock(held))),
         }
+        self.core.send();
     }
 
     fn line(&self, level: Level, depth: usize, line: Line, text: String) {
@@ -338,6 +352,7 @@ impl<'k> Node<'k> {
             line,
             text,
         }]);
+        self.core.send();
     }
 
     fn write(&self, records: Vec<Record>) {
