@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A block that is a pack as it stands runs in place, whatever holds it: `ColumnMajor` data of one row or one column, or a faer, ndarray or nalgebra matrix of one contiguous column or of contiguous rows. `Packing::padded` adds no spare column to it, and a kernel that fails may leave it partly changed. So may one that fails on a column alone of an nalgebra matrix, which now runs in place where it is contiguous, as faer's and ndarray's did.
+- `by_packs` copies faer's, ndarray's and nalgebra's matrices straight from their entries, without a column of scratch in between unless their rows and columns interleave, and copies packs of more than 1,024 rows in passes of 256, faster where a pack does not fit in cache.
+
+### Removed
+
+- **Breaking:** `Layout`, `MatrixMut::layout_mut` and `MatrixMut::column_mut`: only this crate's blocks say where their entries are. A type of your own drops both methods and is copied column by column; to run in place, pass its data as a `PackMut`, `ColumnMajor` or `Columns`, or as a view of a supported library.
+
 ## [0.8.1] - 2026-12-22
 
 ### Fixed
