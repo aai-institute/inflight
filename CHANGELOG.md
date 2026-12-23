@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-23
+
 ### Added
 
 - `parallel::Disjoint::claims_by(batch)`: `claims` in batches of a length the caller chooses from each start, such as by the sets' work, so large neighbours are claimed apart and small sets still share a batch (aai-institute/approx-chol#629).
 
 ### Fixed
 
-- A `log::Sink` may use rayon; it could deadlock the call it logs. Other threads no longer wait for it: lines they report while it writes queue up, and the thread that writes hands them over too, in the order as before and before the call returns. So a sink's panic may unwind through another thread than the one that reported the line, and a row may open before its scope's line comes (#138).
+- A `log::Sink` may use rayon; it could deadlock the call it logs. It still gets each line once, in the same order, before the call returns. Other threads no longer wait for a slow sink: their lines queue up for the thread that writes. So a line, or a sink's panic, may come on another thread than the one that reported the line, and a row may open before its scope's line (#138).
 - A `log::Sink` that panics on a scope's opening or closing line still gets the lines of the scopes beside it.
 
 ## [0.9.0] - 2026-12-23
@@ -244,7 +246,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/aai-institute/inflight/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/aai-institute/inflight/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/aai-institute/inflight/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/aai-institute/inflight/compare/v0.7.3...v0.8.0
