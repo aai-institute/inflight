@@ -2,9 +2,10 @@
 //! own wording (`Display`) laid out by depth, with the time each scope took, and a row for each
 //! scope that is open.
 //!
-//! Lines from the thread that opened the call's root are written as they happen. A scope opened
-//! on another thread, or beside a sibling still open, is held and written whole when it closes,
-//! after that sibling. What the parent itself reports meanwhile may land between a sibling's lines.
+//! Lines from the thread that opened the call's root are written as they happen, behind any the
+//! sink is still at. A scope opened on another thread, or beside a sibling still open, is held and
+//! written whole when it closes, after that sibling. What the parent itself reports meanwhile may
+//! land between a sibling's lines.
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
@@ -142,7 +143,8 @@ pub trait Sink: Send + Sync {
     ///
     /// One thread at a time hands lines over: its own, and those others report meanwhile, which
     /// queue up without limit while their threads go on. So a slow sink holds one thread up, and
-    /// a panic unwinds through that thread, once the queue is empty, whichever reported the line.
+    /// a panic unwinds through that thread, once the queue is empty, whichever reported the line;
+    /// if that thread is unwinding already, it is swallowed.
     fn record(&self, record: Record);
     /// A row's change, from whichever thread reports it; `id` is the row's alone, among
     /// every row of the process. Rows do not queue: one may open, and even close, before its
