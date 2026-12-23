@@ -1,5 +1,6 @@
 use super::*;
 use dyn_stack::MemBuffer;
+use rstest::rstest;
 
 /// Doubles each entry and adds its row: the same for a column whatever pack it rides in.
 fn kernel(pack: PackMut<'_, f64>, _: &mut MemStack) -> Result<(), ()> {
@@ -110,17 +111,23 @@ fn check<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
     }
 }
 
+#[rstest]
+#[case(5, 1)]
+#[case(5, 2)]
+#[case(5, 7)]
+#[case(5, 9)]
+#[case(5, 20)]
+#[case::in_several_passes(ONE_PASS + PASS + 3, 15)]
+fn every_layout_gives_each_column_what_it_gets_alone(#[case] rows: usize, #[case] count: usize) {
+    check(&mut Columns::new(&mut columns(rows, count)).unwrap());
+    let mut data = vec![0.0; rows * count];
+    check(&mut ColumnMajor::new(&mut data, rows).unwrap());
+    check(&mut Opaque(ColumnMajor::new(&mut data, rows).unwrap()));
+}
+
+/// One pack, and wider ones: copied in row chunks.
 #[test]
-fn every_layout_gives_each_column_what_it_gets_alone() {
-    // In one pass over the rows, and in several.
-    let short = [1, 2, 7, 9, 20].map(|count| (5, count));
-    for (rows, count) in short.into_iter().chain([(ONE_PASS + PASS + 3, 15)]) {
-        check(&mut Columns::new(&mut columns(rows, count)).unwrap());
-        let mut data = vec![0.0; rows * count];
-        check(&mut ColumnMajor::new(&mut data, rows).unwrap());
-        check(&mut Opaque(ColumnMajor::new(&mut data, rows).unwrap()));
-    }
-    // One pack, and one wider than a pack: copied in row chunks.
+fn rows_give_each_column_what_it_gets_alone() {
     check(&mut [[0.0; 3]; 5][..]);
     check(&mut [[0.0; 12]; 5][..]);
     check(&mut [[0.0; 23]; 5][..]);
@@ -200,35 +207,32 @@ fn one_pack_is_sized_without_its_block() {
     );
 }
 
-#[test]
-fn a_spare_column_comes_in_zero() {
-    // The first pack's, and a later one's: it holds the first's entries until reset.
-    fn spare_is_zero<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
-        for packing in [Packing::padded().up_to(8), Packing::padded().up_to(4)] {
-            let mut spare = Vec::new();
-            (0..7).for_each(|c| block.write_column(c, &[1.0; 5]));
-            let need = scratch_for::<f64, _>(block, packing, |_| StackReq::EMPTY);
-            let mut buffer = MemBuffer::new(need);
-            let ran = by_packs(block, packing, MemStack::new(&mut buffer), |pack, _| {
-                let width = pack.width();
-                let data = pack.into_flat();
-                spare = data
-                    .iter()
-                    .skip(width - 1)
-                    .step_by(width)
-                    .copied()
-                    .collect();
-                data.fill(9.0);
-                Ok::<(), ()>(())
-            });
-            ran.unwrap();
-            assert_eq!(spare, [0.0; 5], "{packing:?}");
-        }
+/// The first pack's, and a later one's: it holds the first's entries until reset.
+#[rstest]
+#[case::of_the_first_pack(8)]
+#[case::of_a_later_pack(4)]
+fn a_spare_column_comes_in_zero(#[case] max_width: usize) {
+    fn spare_is_zero<M: MatrixMut<f64> + ?Sized>(block: &mut M, packing: Packing) {
+        let mut spare = Vec::new();
+        (0..7).for_each(|c| block.write_column(c, &[1.0; 5]));
+        let need = scratch_for::<f64, _>(block, packing, |_| StackReq::EMPTY);
+        let mut buffer = MemBuffer::new(need);
+        let ran = by_packs(block, packing, MemStack::new(&mut buffer), |pack, _| {
+            let width = pack.width();
+            let data = pack.into_flat();
+            spare = data.chunks_exact(width).map(|row| row[width - 1]).collect();
+            data.fill(9.0);
+            Ok::<(), ()>(())
+        });
+        ran.unwrap();
+        assert_eq!(spare, [0.0; 5]);
     }
+    let packing = Packing::padded().up_to(max_width);
     let mut data = vec![0.0; 5 * 7];
-    spare_is_zero(&mut ColumnMajor::new(&mut data, 5).unwrap());
-    spare_is_zero(&mut Opaque(ColumnMajor::new(&mut data, 5).unwrap()));
-    spare_is_zero(&mut Columns::new(&mut columns(5, 7)).unwrap());
+    let mut block = ColumnMajor::new(&mut data, 5).unwrap();
+    spare_is_zero(&mut block, packing);
+    spare_is_zero(&mut Opaque(block), packing);
+    spare_is_zero(&mut Columns::new(&mut columns(5, 7)).unwrap(), packing);
 }
 
 #[test]
@@ -264,22 +268,18 @@ fn no_rows_run_no_kernel_in_any_layout() {
     }
 }
 
-#[test]
-fn a_failing_column_of_a_wider_pack_is_not_written() {
-    for rows in [1, 2] {
-        let mut data = vec![1.0; rows * 3];
-        let need = PackMut::<f64>::by_column_scratch(3, rows, StackReq::EMPTY);
-        let mut buffer = MemBuffer::new(need);
-        let fails = |column: &mut [f64], _: &mut MemStack| {
-            column.fill(9.0);
-            Err(())
-        };
-        let ran = PackMut::new(&mut data, 3).by_column(MemStack::new(&mut buffer), fails);
-        assert!(
-            ran.is_err() && data.iter().all(|&v| v == 1.0),
-            "{rows} rows"
-        );
-    }
+#[rstest]
+fn a_failing_column_of_a_wider_pack_is_not_written(#[values(1, 2)] rows: usize) {
+    let mut data = vec![1.0; rows * 3];
+    let need = PackMut::<f64>::by_column_scratch(3, rows, StackReq::EMPTY);
+    let mut buffer = MemBuffer::new(need);
+    let fails = |column: &mut [f64], _: &mut MemStack| {
+        column.fill(9.0);
+        Err(())
+    };
+    let ran = PackMut::new(&mut data, 3).by_column(MemStack::new(&mut buffer), fails);
+    assert!(ran.is_err());
+    assert_eq!(data, vec![1.0; rows * 3]);
 }
 
 /// A caller's own block.

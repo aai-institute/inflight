@@ -195,34 +195,32 @@ impl<'a, T> From<PackMut<'a, T>> for Strided<'a, T> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
-    #[test]
-    fn entries_that_share_a_place_are_refused() {
-        // Rows of columns, column-major, both with gaps, either backwards, one row, one column, none.
-        for (shape, strides) in [
-            ([4, 3], [3, 1]),
-            ([4, 3], [1, 4]),
-            ([2, 3], [5, 2]),
-            ([3, 2], [2, 6]),
-            ([4, 3], [-3, 1]),
-            ([4, 3], [1, -4]),
-            ([1, 12], [0, 1]),
-            ([12, 1], [1, 0]),
-            ([0, 9], [0, 0]),
-        ] {
-            assert!(apart(shape, strides), "{shape:?} at {strides:?}");
-        }
-        for (shape, strides) in [
-            ([4, 3], [1, 1]),
-            ([4, 3], [2, 1]),
-            ([4, 3], [1, 3]),
-            ([4, 3], [-2, 1]),
-            ([2, 2], [1, 0]),
-            ([1, 2], [1, 0]),
-            ([usize::MAX, 2], [1, isize::MAX]),
-        ] {
-            assert!(!apart(shape, strides), "{shape:?} at {strides:?}");
-        }
+    #[rstest]
+    #[case::rows([4, 3], [3, 1], true)]
+    #[case::columns([4, 3], [1, 4], true)]
+    #[case::rows_with_gaps([2, 3], [5, 2], true)]
+    #[case::columns_with_gaps([3, 2], [2, 6], true)]
+    #[case::rows_backwards([4, 3], [-3, 1], true)]
+    #[case::columns_backwards([4, 3], [1, -4], true)]
+    #[case::one_row([1, 12], [0, 1], true)]
+    #[case::one_column([12, 1], [1, 0], true)]
+    #[case::no_rows([0, 9], [0, 0], true)]
+    #[case::one_stride_for_both([4, 3], [1, 1], false)]
+    #[case::rows_overlap([4, 3], [2, 1], false)]
+    #[case::columns_overlap([4, 3], [1, 3], false)]
+    #[case::rows_overlap_backwards([4, 3], [-2, 1], false)]
+    #[case::columns_in_one_place([2, 2], [1, 0], false)]
+    #[case::one_row_in_one_place([1, 2], [1, 0], false)]
+    #[case::past_the_address_space([usize::MAX, 2], [1, isize::MAX], false)]
+    fn entries_that_share_a_place_are_refused(
+        #[case] shape: [usize; 2],
+        #[case] strides: [isize; 2],
+        #[case] entries_apart: bool,
+    ) {
+        assert_eq!(apart(shape, strides), entries_apart);
     }
 }
