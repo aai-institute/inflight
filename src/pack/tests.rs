@@ -21,7 +21,7 @@ fn expected(columns: &[Vec<f64>]) -> Vec<Vec<f64>> {
     columns.iter().map(each).collect()
 }
 
-fn columns(rows: usize, count: usize) -> Vec<Vec<f64>> {
+pub(super) fn columns(rows: usize, count: usize) -> Vec<Vec<f64>> {
     (0..count)
         .map(|c| (0..rows).map(|i| (c * 100 + i) as f64).collect())
         .collect()
@@ -33,7 +33,7 @@ fn run<M: MatrixMut<f64> + ?Sized>(block: &mut M, packing: Packing) {
     by_packs(block, packing, MemStack::new(&mut buffer), kernel).unwrap();
 }
 
-const PACKINGS: [Packing; 3] = [Packing::exact(), Packing::padded(), Packing::even()];
+pub(super) const PACKINGS: [Packing; 3] = [Packing::exact(), Packing::padded(), Packing::even()];
 
 #[test]
 fn packings_split_columns_as_they_say() {
@@ -283,7 +283,7 @@ fn a_failing_column_of_a_wider_pack_is_not_written(#[values(1, 2)] rows: usize) 
 }
 
 /// A caller's own block.
-struct Opaque<'a>(ColumnMajor<'a, f64>);
+pub(super) struct Opaque<'a>(pub(super) ColumnMajor<'a, f64>);
 
 impl MatrixMut<f64> for Opaque<'_> {
     fn rows(&self) -> usize {

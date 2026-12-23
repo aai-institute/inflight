@@ -8,7 +8,8 @@
 //! [`by_packs`] hands any block to a kernel in packs, split as a [`Packing`] says: where it is when
 //! it is one, copied in and out otherwise. It never mixes columns, so a kernel that keeps its
 //! columns apart, in arithmetic that does not depend on the width, gives each the bits it would get
-//! alone, whatever its layout and whichever pack it rides in. Behind the `pack` feature.
+//! alone, whatever its layout and whichever pack it rides in. With the `rayon` feature,
+//! `ParallelPacks` runs several at once. Behind the `pack` feature.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -24,9 +25,13 @@ mod faer;
 mod nalgebra;
 #[cfg(feature = "ndarray")]
 mod ndarray;
+#[cfg(feature = "rayon")]
+mod parallel_packs;
 mod strided;
 
 pub use crate::with_width;
+#[cfg(feature = "rayon")]
+pub use parallel_packs::ParallelPacks;
 
 /// The widest pack a [`Packing`] makes unless told otherwise, and the widest [`with_width`]
 /// dispatches without a list: 8 `f64` fill a 512-bit register.
@@ -510,6 +515,10 @@ impl<T, C: AsMut<[T]>> Separate<T> for Columns<'_, T, C> {
     fn column(&mut self, column: usize) -> &mut [T] {
         self.columns[column].as_mut()
     }
+    #[cfg(feature = "rayon")]
+    fn all(&mut self) -> Vec<&mut [T]> {
+        self.columns.iter_mut().map(AsMut::as_mut).collect()
+    }
 }
 
 impl<T: Copy, C: AsRef<[T]> + AsMut<[T]>> MatrixMut<T> for Columns<'_, T, C> {
@@ -713,13 +722,24 @@ pub fn scratch_bound<T>(
     packing: Packing,
     kernel: impl Fn(usize) -> StackReq,
 ) -> StackReq {
+    bound::<T>(rows, columns, packing, Via::Staged, kernel)
+}
+
+/// [`scratch_bound`] of blocks copied `via`, or by a way that takes less.
+fn bound<T>(
+    rows: usize,
+    columns: usize,
+    packing: Packing,
+    via: Via,
+    kernel: impl Fn(usize) -> StackReq,
+) -> StackReq {
     // No plan for fewer columns has a wider pack than this first one, padded or not.
     let first = packing.packs(columns.min(packing.max_width)).next();
     let Some((top, _)) = first.filter(|_| rows > 0) else {
         return StackReq::EMPTY;
     };
     let kernels = (1..=top).map(kernel).fold(StackReq::EMPTY, StackReq::or);
-    copied::<T>(rows, Via::Staged, [top, top], kernels)
+    copied::<T>(rows, via, [top, top], kernels)
 }
 
 /// The widths of the first and the last pack of a plan, the only two it has.

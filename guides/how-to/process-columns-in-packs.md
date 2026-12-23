@@ -87,7 +87,42 @@ With the `faer`, `ndarray` or `nalgebra` feature, pass that library's matrix in 
 | is much faster at the full width than one below it | [`Packing::padded()`](crate::pack::Packing::padded), which fills up a rest that is one column short |
 | is compiled for other widths | [`.up_to(max)`](crate::pack::Packing::up_to), and list every width up to `max` in `with_width!` |
 
-## 4. Test that columns do not mix
+## 4. Run packs at once
+
+A kernel that cannot use several threads itself leaves the others idle while its packs run one after another. With the `rayon` feature, [`ParallelPacks`](crate::pack::ParallelPacks) runs several packs at once, each on scratch of its own. It holds the packing, the threads to spend and what the kernel takes, so that the stack it asks for is the one it runs on:
+
+```rust
+# fn kernel<const K: usize>(lower: &[f64], x: &mut [[f64; K]]) {
+#     for i in 1..x.len() {
+#         let above = x[i - 1];
+#         for c in 0..K { x[i][c] -= lower[i] * above[c]; }
+#     }
+# }
+use dyn_stack::{MemBuffer, MemStack, StackReq};
+use inflight::pack::{with_width, MatrixMut, Packing, ParallelPacks};
+use inflight::parallel::Threads;
+
+pub fn solve<M: MatrixMut<f64> + ?Sized>(lower: &[f64], block: &mut M, threads: Threads) {
+    assert_eq!(lower.len(), block.rows());
+    // The kernel needs no scratch, whatever the width and its threads.
+    let packs = ParallelPacks::new(Packing::exact(), threads, |_width, _threads| StackReq::EMPTY);
+    let mut buffer = MemBuffer::new(packs.scratch_for(block));
+    packs.run(block, MemStack::new(&mut buffer), |pack, _threads, _stack| {
+        with_width!(pack.width(), K => kernel(lower, pack.into_rows::<K>()));
+    });
+}
+# let mut rows = vec![[1.0; 20]; 3];
+# solve(&[0.0, 0.5, 0.5], &mut rows, Threads::All);
+# assert_eq!(rows, [[1.0; 20], [0.5; 20], [0.75; 20]]);
+```
+
+The columns get the same bits as with `by_packs`, if your kernel's result depends on neither its threads, nor how much scratch it is left, nor the order of the packs. You decide when it pays: waking other threads costs some microseconds, so ask for [`.with_max_packs(1)`](crate::pack::ParallelPacks::with_max_packs) when a block is small.
+
+- **For a kernel that can use threads itself,** pass on the budget it is told: its share while packs run at once, all of it while they run in turn.
+- **For a matrix type of your own,** the packs run in turn. To run them at once, pass its data as one of the blocks above.
+- **For a kernel that can fail,** use `by_packs`: this one has no error to return.
+
+## 5. Test that columns do not mix
 
 With the `testing` feature, [`assert_columns_alone`](crate::pack::assert_columns_alone) checks that each column of a pack gets the bits it would get alone. It applies an operator from one pack to another, so an in-place kernel copies its input first:
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dyn_stack::{MemStack, StackReq};
 
-use super::{pool, Pieces};
+use super::{pool, Pieces, Split};
 
 /// One workspace per piece, side by side on a stack, each on one alignment: a cache line, or the
 /// widest a piece asks.
@@ -96,24 +96,40 @@ impl Regions {
 
     /// `work` on each region carved from `stack`, each on a task of its own.
     pub fn run(&self, stack: &mut MemStack, work: impl Fn(&mut MemStack) + Sync) {
-        split(stack, self.region, self.count, &work);
+        self.run_parts(stack, 0..self.count, |_, stack| work(stack));
+    }
+
+    /// As [`run`](Self::run), each region with a run of `input`'s items, in order, as even as they go.
+    pub(crate) fn run_parts<P: Split>(
+        &self,
+        stack: &mut MemStack,
+        input: P,
+        work: impl Fn(P, &mut MemStack) + Sync,
+    ) {
+        split(stack, input, *self, &work);
     }
 }
 
-fn split(
+fn split<P: Split>(
     stack: &mut MemStack,
-    region: StackReq,
-    workers: usize,
-    work: &(impl Fn(&mut MemStack) + Sync),
+    input: P,
+    Regions { region, count }: Regions,
+    work: &(impl Fn(P, &mut MemStack) + Sync),
 ) {
-    if workers == 1 {
-        return work(stack);
+    if count == 1 {
+        return work(input, stack);
     }
-    let left = workers / 2;
+    let left = count / 2;
     let carved = region.array(left);
     let (mine, rest) = stack.make_aligned_uninit::<u8>(carved.size_bytes(), carved.align_bytes());
-    let mut mine = || split(MemStack::new(mine), region, left, work);
-    let mut rest = || split(rest, region, workers - left, work);
+    // The first half starts now and the other once a thread takes it: an odd item rides in the
+    // first.
+    let items = input.n_items();
+    let first = items / count * left + (items % count * left).div_ceil(count);
+    let (my_input, rest_input) = input.split_at(first);
+    let regions = |count| Regions { region, count };
+    let mine = || split(MemStack::new(mine), my_input, regions(left), work);
+    let rest = || split(rest, rest_input, regions(count - left), work);
     if pool::left_behind() {
         mine();
         rest();
