@@ -126,8 +126,9 @@ pub trait Listen<S: Reports>: Sync {
         Opened::Same
     }
 
-    /// The scope's latest progress, heard in order: the scope's other threads wait as it runs, so it
-    /// reports nothing back into the call.
+    /// The scope's latest progress, heard in order and by one thread at a time. The scope's other
+    /// threads go on counting as it runs, and the next progress is the latest by then, so it may
+    /// skip counts, never the last. It may use rayon, whose waits can run other tasks of the call.
     fn progress(&self, _progress: Progress) {}
 
     /// The scope's latest convergence.
@@ -302,8 +303,14 @@ pub struct Scope<'s, S: Reports> {
     fills: Option<&'s Part<'s, S>>,
     // Its one count, once open.
     counted: OnceLock<Counted>,
-    // Under a lock, so reports from several threads stay in order.
-    done: Mutex<u64>,
+    done: Relay<Done>,
+}
+
+// How far a scope's count has got, and the progress its listener has not heard yet.
+#[derive(Default)]
+struct Done {
+    units: u64,
+    unheard: Option<Progress>,
 }
 
 // A scope's count: what it states, and each thread's units its listener has not heard, for a count
@@ -460,7 +467,7 @@ impl<'s, S: Reports> Scope<'s, S> {
             ended: OnceLock::new(),
             fills,
             counted: OnceLock::new(),
-            done: Mutex::new(0),
+            done: Relay::default(),
         }
     }
 
@@ -536,23 +543,31 @@ impl<'s, S: Reports> Scope<'s, S> {
         self.heard.is_some() || self.fills.is_some()
     }
 
-    // Under the lock, so reports reach the listener in the order they were counted.
+    // A report another thread is handing over meanwhile takes this one along.
     fn report(&self, next: impl FnOnce(u64) -> u64, total: Option<u64>, unit: &'static str) {
         if !self.reports() {
             return;
         }
-        let mut done = lock(&self.done);
-        *done = next(*done);
-        if let Some(listener) = self.listener() {
-            listener.progress(Progress {
-                done: *done,
+        let count = |done: &mut Done| {
+            done.units = next(done.units);
+            done.unheard = Some(Progress {
+                done: done.units,
                 total,
                 unit,
             });
-        }
-        if let (Some(part), Some(total)) = (self.fills, total) {
-            part.fill(*done, total);
-        }
+        };
+        self.done.hand_over(
+            count,
+            |done| done.unheard.take(),
+            |progress| {
+                if let Some(listener) = self.listener() {
+                    listener.progress(progress);
+                }
+                if let (Some(part), Some(total)) = (self.fills, progress.total) {
+                    part.fill(progress.done, total);
+                }
+            },
+        );
     }
 
     /// This scope's convergence to `tol`, for an iterative scope whose work is not a count of
@@ -689,7 +704,8 @@ impl<'s, S: Reports> Scope<'s, S> {
 
 /// A scope's count, from [`Scope::count`], or a part's steps, from [`Part::count`]. It counts from
 /// any thread. Its listener hears it in order: each report of a short count, a few thousand at most
-/// of a long one, and all that was counted as the scope ends.
+/// of a long one, less those a newer one overtakes while the listener is busy, and all that was
+/// counted as the scope ends.
 pub struct Work<'w, S: Reports> {
     scope: &'w Scope<'w, S>,
     // The part whose steps it counts, if not the scope's own units.
@@ -999,6 +1015,50 @@ impl<I: Reports, S: Nests<I>> Listen<I> for Joined<'_, S> {
     }
     fn closed(&self, closed: Closed) {
         let _ = self.0.ended.set(closed.ended);
+    }
+}
+
+/// State that several threads change and one at a time hands over, outside the lock: what it is
+/// handed to may wait on rayon, which may run a task that changes the same state on this thread.
+#[derive(Default)]
+pub(crate) struct Relay<T>(Mutex<Relayed<T>>);
+
+#[derive(Default)]
+pub(crate) struct Relayed<T> {
+    pub(crate) state: T,
+    // Whether a thread is handing over; it takes what others change meanwhile.
+    handing: bool,
+}
+
+impl<T> Relay<T> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Relayed<T>> {
+        lock(&self.0)
+    }
+
+    /// Changes the state, then gives what `take` finds in it until it finds nothing, unless another
+    /// thread, or a caller further up this one, is at it already and will find the change.
+    pub(crate) fn hand_over<V>(
+        &self,
+        change: impl FnOnce(&mut T),
+        take: impl Fn(&mut T) -> Option<V>,
+        give: impl Fn(V),
+    ) {
+        let mut relayed = self.lock();
+        change(&mut relayed.state);
+        if relayed.handing {
+            return;
+        }
+        while let Some(value) = take(&mut relayed.state) {
+            relayed.handing = true;
+            drop(relayed);
+            let given = panic::catch_unwind(AssertUnwindSafe(|| give(value)));
+            relayed = self.lock();
+            relayed.handing = false;
+            if let Err(panic) = given {
+                drop(relayed);
+                panic::resume_unwind(panic);
+            }
+        }
     }
 }
 

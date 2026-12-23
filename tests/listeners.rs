@@ -367,3 +367,23 @@ fn a_pair_whose_second_panics_in_open_leaves_no_open_scope_recorded() {
         assert!(child.closed.is_some(), "{name:?} opened, never closed");
     }
 }
+
+// A listener whose progress waits on rayon, which may run a task of the call it hears.
+#[cfg(feature = "rayon")]
+struct Yields(std::sync::Arc<Mutex<Vec<u64>>>);
+
+#[cfg(feature = "rayon")]
+impl Listen<Named> for Yields {
+    fn progress(&self, progress: Progress) {
+        self.0.lock().unwrap().push(progress.done);
+        rayon::yield_now();
+    }
+}
+
+#[cfg(feature = "rayon")]
+#[test]
+fn a_progress_that_uses_rayon_finishes_and_hears_every_count_once() {
+    let heard = std::sync::Arc::default();
+    common::count_a_step_inside_a_callback(Yields(std::sync::Arc::clone(&heard)));
+    assert_eq!(*heard.lock().unwrap(), [0, 1, 2]);
+}
