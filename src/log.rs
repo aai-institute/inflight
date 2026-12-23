@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
@@ -179,7 +180,7 @@ where
     S::Event: Display,
 {
     fn open(&self, root: &S) -> Opened<'_, S> {
-        let node = Node::new(&self.0, None, root.level(), || root.to_string());
+        let node = Node::new(&self.0, None, root);
         Opened::With(Box::new(node))
     }
 }
@@ -191,7 +192,7 @@ where
     S::Event: Display,
 {
     fn open(&self, scope: &S) -> Opened<'_, S> {
-        let node = Node::new(&self.core, Some(self), scope.level(), || scope.to_string());
+        let node = Node::new(&self.core, Some(self), scope);
         Opened::With(Box::new(node))
     }
     fn progress(&self, progress: Progress) {
@@ -209,6 +210,7 @@ where
     fn event(&self, level: Level, event: &S::Event) {
         let depth = self.depth + usize::from(self.shown);
         self.line(level, depth, Line::Event, event.to_string());
+        self.core.send();
     }
     fn closed(&self, closed: Closed) {
         Node::closed(self, closed);
@@ -276,15 +278,15 @@ struct Node<'k> {
 
 impl<'k> Node<'k> {
     // A scope opening on the current thread, the call's root without a parent.
-    fn new(
+    fn new<S: Reports + Display>(
         core: &Arc<Core<'k>>,
         parent: Option<&Arc<Node<'k>>>,
-        level: Level,
-        text: impl FnOnce() -> String,
+        scope: &S,
     ) -> Arc<Self> {
+        let (name, level) = (scope.name(), scope.level());
         let shown = level <= core.threshold;
         // Worded first: a `Display` that panics leaves nothing claimed.
-        let text = shown.then(text);
+        let text = shown.then(|| scope.to_string());
         let thread = thread::current().id();
         // It writes where its parent does only on the parent's own thread, and only while no other
         // child does.
@@ -311,13 +313,25 @@ impl<'k> Node<'k> {
         });
         if let Some(text) = text {
             node.line(level, depth, Line::Opened, text.clone());
+            let sent = panic::catch_unwind(AssertUnwindSafe(|| core.send()));
             // Its row opens with it, whichever thread it is on: a held scope's lines wait, its row
             // does not.
-            node.draw(Bar::Opened {
+            let row = Bar::Opened {
                 parent: above,
                 depth,
                 text,
-            });
+            };
+            let drawn = panic::catch_unwind(AssertUnwindSafe(|| node.draw(row)));
+            // Nothing else closes a scope whose opening panics, and its siblings would wait for it.
+            if let Err(panic) = sent.and(drawn) {
+                let closed = Closed {
+                    name,
+                    ended: Ended::Unwound,
+                    elapsed: Duration::ZERO,
+                };
+                Node::closed(&node, closed);
+                panic::resume_unwind(panic);
+            }
         }
         node
     }
@@ -329,7 +343,7 @@ impl<'k> Node<'k> {
     }
 
     fn closed(&self, closed: Closed) {
-        self.draw(Bar::Closed);
+        let drawn = panic::catch_unwind(AssertUnwindSafe(|| self.draw(Bar::Closed)));
         if self.shown {
             let line = Line::Closed {
                 ended: closed.ended,
@@ -338,14 +352,18 @@ impl<'k> Node<'k> {
             // A closing names its scope; its opening said the rest.
             self.line(self.level, self.depth, line, closed.name.to_string());
         }
-        let Some(parent) = &self.parent else { return };
-        match &self.held {
-            None => parent.direct_child_closed(),
-            Some(held) => parent.adopt(std::mem::take(&mut *lock(held))),
+        if let Some(parent) = &self.parent {
+            match &self.held {
+                None => parent.direct_child_closed(),
+                Some(held) => parent.adopt(std::mem::take(&mut *lock(held))),
+            }
         }
+        // Only now: a sink that panics leaves no sibling waiting for this scope.
         self.core.send();
+        drawn.unwrap_or_else(|panic| panic::resume_unwind(panic));
     }
 
+    // The caller sends it.
     fn line(&self, level: Level, depth: usize, line: Line, text: String) {
         self.write(vec![Record {
             level,
@@ -354,7 +372,6 @@ impl<'k> Node<'k> {
             line,
             text,
         }]);
-        self.core.send();
     }
 
     fn write(&self, records: Vec<Record>) {
