@@ -1,8 +1,8 @@
-//! A block by its memory: entries at two strides from one pointer. The only place in `pack`
-//! that holds a pointer.
+//! A block by its memory: entries at two strides from one pointer, split between columns. The only
+//! place in `pack` that holds a pointer.
 #![allow(
     unsafe_code,
-    reason = "one mutable borrow, its entries checked apart when it is made"
+    reason = "one mutable borrow cut between columns, its entries checked apart when it is made"
 )]
 
 use std::marker::PhantomData;
@@ -25,7 +25,8 @@ pub trait Separate<T> {
     fn column(&mut self, column: usize) -> &mut [T];
 }
 
-/// A block of entries at a stride between rows and one between columns, no two at one place.
+/// A block of entries at a stride between rows and one between columns, no two at one place. It
+/// splits between columns, so tasks can each write their own.
 pub struct Strided<'a, T> {
     data: *mut T,
     /// The rows and the columns.
@@ -34,6 +35,10 @@ pub struct Strided<'a, T> {
     strides: [isize; 2],
     _data: PhantomData<&'a mut [T]>,
 }
+
+// SAFETY: it is a `&mut` to its entries, which no other view reaches, so it moves between threads
+// when `T` does.
+unsafe impl<T: Send> Send for Strided<'_, T> {}
 
 /// Whether no two entries share a place: each row ends before the next begins, or each column does.
 fn apart([rows, columns]: [usize; 2], strides: [isize; 2]) -> bool {
@@ -143,6 +148,31 @@ impl<'a, T> Strided<'a, T> {
     }
 }
 
+/// Its columns.
+#[cfg(feature = "rayon")]
+impl<T: Send> crate::parallel::Split for Strided<'_, T> {
+    type Item = Self;
+    fn n_items(&self) -> usize {
+        self.shape[1]
+    }
+    fn split_at(self, mid: usize) -> (Self, Self) {
+        let [rows, columns] = self.shape;
+        let rest = columns.checked_sub(mid).expect("a split inside the block");
+        // Past the last column it points anywhere, with no entry left to reach.
+        let start = self.strides[1].wrapping_mul(mid as isize);
+        let rest = Self {
+            data: self.data.wrapping_offset(start),
+            shape: [rows, rest],
+            ..self
+        };
+        let shape = [rows, mid];
+        (Self { shape, ..self }, rest)
+    }
+    fn into_item(self) -> Self {
+        self
+    }
+}
+
 impl<T: Copy> Strided<'_, T> {
     /// Copies `rows` of `columns` to the same rows of `to`, whose column `first` is their first.
     pub(super) fn copy_to(
@@ -222,5 +252,41 @@ mod tests {
         #[case] entries_apart: bool,
     ) {
         assert_eq!(apart(shape, strides), entries_apart);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[rstest]
+    #[case::rows(0, [3, 1])]
+    #[case::columns(0, [1, 4])]
+    #[case::rows_with_gaps(0, [4, 1])]
+    #[case::columns_with_gaps(0, [2, 9])]
+    #[case::columns_backwards(2, [3, -1])]
+    fn a_split_leaves_each_side_its_own_columns(#[case] start: usize, #[case] strides: [isize; 2]) {
+        use crate::parallel::Split;
+        let mut data = vec![0; 36];
+        let first = data[start..].as_mut_ptr();
+        // SAFETY: the furthest entries, 3 rows and 2 columns on, are inside the 36.
+        let block = unsafe { Layout::at_strides(first, [4, 3], strides) };
+        let Layout::Strided(block) = block else {
+            panic!("the entries are apart")
+        };
+        let (first, mut last) = block.split_at(2);
+        let (mut first, none) = first.split_at(2);
+        assert_eq!([first.shape[1], none.shape[1], last.shape[1]], [2, 0, 1]);
+        assert!(!none.is_pack());
+        let fill = |side: &mut Strided<'_, usize>, mut rows: Vec<usize>| {
+            let width = side.shape[1];
+            let pack = Strided::from(PackMut::new(&mut rows, width));
+            pack.copy_to(0..4, 0..width, side, 0);
+        };
+        fill(&mut last, vec![3; 4]);
+        fill(&mut first, [1, 2].repeat(4));
+        let past = std::panic::catch_unwind(|| first.at(0, 2));
+        assert!(past.is_err(), "the split's other side is out of reach");
+        let [row, column] = strides;
+        let at = |i: usize, c: usize| {
+            data[start.wrapping_add_signed(i as isize * row + c as isize * column)]
+        };
+        assert!((0..12).all(|e| at(e % 4, e / 4) == e / 4 + 1));
     }
 }
