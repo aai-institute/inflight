@@ -391,36 +391,52 @@ fn a_scope_whose_wording_panics_takes_no_other_scope_s_lines_with_it() {
     assert_eq!(texts(&sink), ["call", "  next", "  part done", "part done"]);
 }
 
-// A sink that panics once it has kept the line that reads `at`.
+// A sink that panics, once it has kept them, at the lines and rows that `at` names: a line as it
+// reads, a row as `row <text>` when it opens and `row <text> done` when it closes.
 struct Panics {
     lines: Lines,
     // Of the rows open now.
-    rows: Mutex<Vec<u64>>,
-    at: &'static str,
+    rows: Mutex<Vec<(u64, String)>>,
+    at: &'static [&'static str],
+}
+
+impl Panics {
+    fn heard(&self, what: &str) {
+        if self.at.contains(&what) {
+            panic!("{what}");
+        }
+    }
 }
 
 impl Sink for Panics {
     fn record(&self, record: Record) {
         self.lines.record(record);
         let last = texts(&self.lines).pop();
-        assert!(last.unwrap().trim() != self.at, "the sink panics");
+        self.heard(last.unwrap().trim());
     }
     fn bar(&self, id: u64, bar: Bar) {
         let mut rows = self.rows.lock().unwrap();
-        match bar {
-            Bar::Opened { .. } => rows.push(id),
-            Bar::Closed => {
-                let row = rows.iter().position(|&row| row == id);
-                rows.remove(row.expect("a row closes that never opened"));
+        let what = match bar {
+            Bar::Opened { text, .. } => {
+                let what = format!("row {text}");
+                rows.push((id, text));
+                what
             }
-            _ => {}
-        }
+            Bar::Closed => {
+                let row = rows.iter().position(|row| row.0 == id);
+                let (_, text) = rows.remove(row.expect("a row closes that never opened"));
+                format!("row {text} done")
+            }
+            _ => return,
+        };
+        drop(rows);
+        self.heard(&what);
     }
 }
 
-// The lines of a call into a sink that panics at `at`: a phase, with a part on another thread
-// inside its span, and a part after it.
-fn lines_past_a_panic(at: &'static str) -> Vec<String> {
+// The lines of a call into a sink that panics at `at`, of which the caller hears the first: a
+// phase, with a part on another thread inside its span, and a part after it.
+fn lines_past_a_panic(at: &'static [&'static str]) -> Vec<String> {
     let sink = Arc::new(Panics {
         lines: Lines::default(),
         rows: Mutex::default(),
@@ -434,7 +450,8 @@ fn lines_past_a_panic(at: &'static str) -> Vec<String> {
                 std::thread::scope(|s| s.spawn(|| part(0)).join().unwrap())
             })
         }));
-        assert!(phase.is_err(), "the panic reaches the caller");
+        let panic = phase.expect_err("the panic reaches the caller");
+        assert_eq!(panic.downcast_ref::<String>().unwrap(), at[0]);
         part(1)
     });
     assert!(sink.rows.lock().unwrap().is_empty(), "a row is left open");
@@ -443,34 +460,48 @@ fn lines_past_a_panic(at: &'static str) -> Vec<String> {
 
 #[test]
 fn a_sink_that_panics_as_a_scope_closes_still_gets_its_siblings() {
-    assert_eq!(
-        lines_past_a_panic("phase done"),
-        [
-            "call",
-            "  phase: 2 parts",
-            "  phase done",
-            "  part 0",
-            "  part done",
-            "  part 1",
-            "  part done",
-            "call done"
-        ]
-    );
+    for at in [
+        &["phase done"][..],
+        &["row phase: 2 parts done"],
+        &["row phase: 2 parts done", "phase done"],
+    ] {
+        assert_eq!(
+            lines_past_a_panic(at),
+            [
+                "call",
+                "  phase: 2 parts",
+                "  phase done",
+                "  part 0",
+                "  part done",
+                "  part 1",
+                "  part done",
+                "call done"
+            ],
+            "{at:?}"
+        );
+    }
 }
 
 #[test]
-fn a_scope_whose_opening_line_panics_the_sink_is_closed_and_holds_no_sibling() {
-    assert_eq!(
-        lines_past_a_panic("phase: 2 parts"),
-        [
-            "call",
-            "  phase: 2 parts",
-            "  phase unwound",
-            "  part 1",
-            "  part done",
-            "call done"
-        ]
-    );
+fn a_scope_whose_opening_panics_the_sink_is_closed_and_holds_no_sibling() {
+    for at in [
+        &["phase: 2 parts"][..],
+        &["row phase: 2 parts"],
+        &["phase: 2 parts", "phase unwound"],
+    ] {
+        assert_eq!(
+            lines_past_a_panic(at),
+            [
+                "call",
+                "  phase: 2 parts",
+                "  phase unwound",
+                "  part 1",
+                "  part done",
+                "call done"
+            ],
+            "{at:?}"
+        );
+    }
 }
 
 // A sink that waits on rayon at each line, which may run a task of the call it logs.

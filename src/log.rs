@@ -329,7 +329,8 @@ impl<'k> Node<'k> {
                     ended: Ended::Unwound,
                     elapsed: Duration::ZERO,
                 };
-                Node::closed(&node, closed);
+                // Of several panics the first goes on, here and as a scope closes.
+                let _ = panic::catch_unwind(AssertUnwindSafe(|| Node::closed(&node, closed)));
                 panic::resume_unwind(panic);
             }
         }
@@ -359,8 +360,8 @@ impl<'k> Node<'k> {
             }
         }
         // Only now: a sink that panics leaves no sibling waiting for this scope.
-        self.core.send();
-        drawn.unwrap_or_else(|panic| panic::resume_unwind(panic));
+        let sent = panic::catch_unwind(AssertUnwindSafe(|| self.core.send()));
+        (drawn.and(sent)).unwrap_or_else(|panic| panic::resume_unwind(panic));
     }
 
     // The caller sends it.
