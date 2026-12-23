@@ -23,6 +23,9 @@ pub enum Layout<'a, T> {
 /// Columns in slices of their own.
 pub trait Separate<T> {
     fn column(&mut self, column: usize) -> &mut [T];
+    /// Every column's slice, in order.
+    #[cfg(feature = "rayon")]
+    fn all(&mut self) -> Vec<&mut [T]>;
 }
 
 /// A block of entries at a stride between rows and one between columns, no two at one place. It
