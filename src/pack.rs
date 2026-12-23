@@ -129,6 +129,23 @@ impl<'a, T> Pack<'a, T> {
                 .and(inner),
         }
     }
+    /// What [`by_packs`](Self::by_packs) takes from its stack for `width` columns of `n_in` rows
+    /// into `n_out`, `kernel(width)` being what the kernel takes for a pack of `width`.
+    pub fn by_packs_scratch(
+        width: usize,
+        n_in: usize,
+        n_out: usize,
+        packing: Packing,
+        kernel: impl Fn(usize) -> StackReq,
+    ) -> StackReq {
+        if width <= packing.max_width {
+            return kernel(width);
+        }
+        let [first, last] = widths(packing.packs(width));
+        let side = |rows: usize| StackReq::new::<T>(rows.saturating_mul(first.max(last)));
+        let kernels = kernel(first).or(kernel(last));
+        side(n_in).and(side(n_out)).and(kernels)
+    }
 }
 
 impl<T: Copy> Pack<'_, T> {
@@ -155,6 +172,44 @@ impl<T: Copy> Pack<'_, T> {
             }
             apply(&x, &mut out, stack)?;
             scatter(&out, y.data, width, c);
+        }
+        Ok(())
+    }
+}
+
+impl<T: Copy + Default> Pack<'_, T> {
+    /// `kernel` on every column, from these into `y`'s, which may have other rows: on both packs as
+    /// they are up to `packing`'s widest, else on packs split as `packing`, each copied out and
+    /// back on `stack`. [`by_packs`] does so in place.
+    ///
+    /// `kernel` writes every entry of its output and reads none first: it comes in holding
+    /// anything. An error stops at its pack: those before it are written, its own only when nothing
+    /// was split. `stack` holds at least [`by_packs_scratch`](Self::by_packs_scratch).
+    pub fn by_packs<E>(
+        self,
+        mut y: PackMut<'_, T>,
+        packing: Packing,
+        stack: &mut MemStack,
+        mut kernel: impl FnMut(Pack<'_, T>, PackMut<'_, T>, &mut MemStack) -> Result<(), E>,
+    ) -> Result<(), E> {
+        assert_eq!(self.width, y.width, "one width on both sides");
+        if self.width <= packing.max_width {
+            return kernel(self, y, stack);
+        }
+        let [first, last] = widths(packing.packs(self.width));
+        let widest = first.max(last);
+        let (mut from, stack) = stack.make_with(self.rows() * widest, |_| T::default());
+        let (mut to, stack) = stack.make_with(y.rows() * widest, |_| T::default());
+        let mut column = 0;
+        for (width, filled) in packing.packs(self.width) {
+            let from = &mut from[..self.rows() * width];
+            let to = &mut to[..y.rows() * width];
+            copy_columns((self, column), (PackMut::new(from, width), 0), filled);
+            let rows = from.chunks_exact_mut(width);
+            rows.for_each(|row| row[filled..].fill(T::default()));
+            kernel(Pack::new(from, width), PackMut::new(to, width), stack)?;
+            copy_columns((Pack::new(to, width), 0), (y.rb_mut(), column), filled);
+            column += filled;
         }
         Ok(())
     }
@@ -221,6 +276,16 @@ fn gather<T: Copy>(data: &[T], width: usize, c: usize, column: &mut [T]) {
         .iter_mut()
         .zip(rows)
         .for_each(|(to, row)| *to = row[c]);
+}
+
+/// Copies `count` columns between packs, each given with the first one copied.
+fn copy_columns<T: Copy>(from: (Pack<'_, T>, usize), to: (PackMut<'_, T>, usize), count: usize) {
+    let ((from, a), (to, b)) = (from, to);
+    let rows = from.data.chunks_exact(from.width);
+    for (to, from) in to.data.chunks_exact_mut(to.width).zip(rows) {
+        let columns = to[b..b + count].iter_mut().zip(&from[a..a + count]);
+        columns.for_each(|(to, &from)| *to = from);
+    }
 }
 
 fn scatter<T: Copy>(column: &[T], data: &mut [T], width: usize, c: usize) {

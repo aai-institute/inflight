@@ -282,6 +282,40 @@ fn a_failing_column_of_a_wider_pack_is_not_written(#[values(1, 2)] rows: usize) 
     assert_eq!(data, vec![1.0; rows * 3]);
 }
 
+/// Five rows into three, on a stack of just its scratch: each column gets what it gets alone, and a
+/// spare one comes in zero.
+#[test]
+fn packs_split_between_an_input_and_an_output() {
+    for packing in PACKINGS.map(|packing| packing.up_to(4)) {
+        let scratch =
+            |width| Pack::<f64>::by_packs_scratch(width, 5, 3, packing, StackReq::new::<f64>);
+        for width in 1..=12 {
+            assert_columns_alone(width, 5, 3, scratch, |x, y, stack| {
+                let columns = x.width();
+                let plan: Vec<_> = match columns {
+                    ..=4 => vec![(columns, columns)],
+                    _ => packing.packs(columns).collect(),
+                };
+                let mut plan = plan.into_iter();
+                x.by_packs(y, packing, stack, |x, y, stack| {
+                    let (k, filled) = plan.next().expect("no more packs than the plan");
+                    assert_eq!((x.width(), x.rows(), y.rows()), (k, 5, 3));
+                    let (mut sum, _) = stack.make_with(k, |_| 0.0);
+                    for row in x.as_flat().chunks_exact(k) {
+                        assert!(row[filled..].iter().all(|&spare| spare == 0.0));
+                        sum.iter_mut().zip(row).for_each(|(sum, x)| *sum += x);
+                    }
+                    for (i, row) in y.into_flat().chunks_exact_mut(k).enumerate() {
+                        let sums = row.iter_mut().zip(&*sum);
+                        sums.for_each(|(y, sum)| *y = sum * i as f64);
+                    }
+                    Ok::<(), ()>(())
+                })
+            });
+        }
+    }
+}
+
 /// A caller's own block.
 pub(super) struct Opaque<'a>(pub(super) ColumnMajor<'a, f64>);
 

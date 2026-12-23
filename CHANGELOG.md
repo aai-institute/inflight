@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Pack::by_packs` runs a kernel from one pack into another, of any number of columns and other rows, as `by_packs` does in place; `Pack::by_packs_scratch` is what it takes.
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
