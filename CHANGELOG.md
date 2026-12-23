@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `parallel::Disjoint::claims_by(batch)`: `claims` in batches of a length the caller chooses from each start, such as by the sets' work, so large neighbours are claimed apart and small sets still share a batch (aai-institute/approx-chol#629).
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
