@@ -642,7 +642,7 @@ fn route_pack(width: usize, packing: Packing) -> Option<Via> {
 /// How a block is copied into packs, or `None` for one that is a pack and runs in place.
 fn route<T>(layout: &Layout<'_, T>, packing: Packing) -> Option<Via> {
     match layout {
-        Layout::Strided(block) if block.is_pack() => route_pack(block.shape[1], packing),
+        Layout::Strided(block) if block.is_pack() && block.shape[1] <= packing.max_width => None,
         Layout::Strided(block) if !block.has_columns() => Some(Via::Entries),
         Layout::Strided(_) | Layout::Slices(_) => Some(Via::Slices),
         Layout::Opaque => Some(Via::Staged),
@@ -734,7 +734,7 @@ fn widths(plan: impl DoubleEndedIterator<Item = (usize, usize)>) -> [usize; 2] {
 fn carved(via: Via, [first, last]: [usize; 2]) -> usize {
     match (via, first.max(last)) {
         (Via::Slices, 1) => 0,
-        (Via::Staged, widest) if widest > 1 => widest + 1,
+        (Via::Staged, widest) if widest > 1 => widest.saturating_add(1),
         (_, widest) => widest,
     }
 }

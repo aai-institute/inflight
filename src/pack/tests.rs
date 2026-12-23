@@ -153,6 +153,16 @@ fn zero_cells_ask_no_alignment() {
         let mut one = ColumnMajor::new(&mut data, 5).unwrap();
         by_packs(&mut one, packing, unaligned_empty(&mut buffer), kernel).unwrap();
         assert_eq!(data, expected(&columns(5, 1)).concat());
+        // Nor do columns of one row that each run alone.
+        let mut row = columns(1, 3).concat();
+        let mut block = ColumnMajor::new(&mut row, 1).unwrap();
+        by_packs(
+            &mut block,
+            packing.up_to(1),
+            unaligned_empty(&mut buffer),
+            kernel,
+        )
+        .unwrap();
         for count in [1, 3, 9] {
             let mut empty = vec![Vec::new(); count];
             let mut block = Columns::new(&mut empty).unwrap();
@@ -192,18 +202,14 @@ fn one_pack_is_sized_without_its_block() {
 
 #[test]
 fn a_spare_column_comes_in_zero() {
-    // The first pack, and a later one: it holds the first's entries until reset.
-    for (columns, packing) in [(7, Packing::padded()), (7, Packing::padded().up_to(4))] {
-        let mut spare = Vec::new();
-        let mut data = vec![1.0; 5 * columns];
-        let mut block = ColumnMajor::new(&mut data, 5).unwrap();
-        let need = scratch_for::<f64, _>(&mut block, packing, |_| StackReq::EMPTY);
-        let mut buffer = MemBuffer::new(need);
-        let ran = by_packs(
-            &mut block,
-            packing,
-            MemStack::new(&mut buffer),
-            |pack, _| {
+    // The first pack's, and a later one's: it holds the first's entries until reset.
+    fn spare_is_zero<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
+        for packing in [Packing::padded().up_to(8), Packing::padded().up_to(4)] {
+            let mut spare = Vec::new();
+            (0..7).for_each(|c| block.write_column(c, &[1.0; 5]));
+            let need = scratch_for::<f64, _>(block, packing, |_| StackReq::EMPTY);
+            let mut buffer = MemBuffer::new(need);
+            let ran = by_packs(block, packing, MemStack::new(&mut buffer), |pack, _| {
                 let width = pack.width();
                 let data = pack.into_flat();
                 spare = data
@@ -214,11 +220,15 @@ fn a_spare_column_comes_in_zero() {
                     .collect();
                 data.fill(9.0);
                 Ok::<(), ()>(())
-            },
-        );
-        ran.unwrap();
-        assert_eq!(spare, [0.0; 5], "{packing:?}");
+            });
+            ran.unwrap();
+            assert_eq!(spare, [0.0; 5], "{packing:?}");
+        }
     }
+    let mut data = vec![0.0; 5 * 7];
+    spare_is_zero(&mut ColumnMajor::new(&mut data, 5).unwrap());
+    spare_is_zero(&mut Opaque(ColumnMajor::new(&mut data, 5).unwrap()));
+    spare_is_zero(&mut Columns::new(&mut columns(5, 7)).unwrap());
 }
 
 #[test]
@@ -294,33 +304,38 @@ impl MatrixMut<f64> for Opaque<'_> {
 #[cfg(any(feature = "faer", feature = "ndarray", feature = "nalgebra"))]
 #[test]
 fn library_blocks_give_each_column_what_it_gets_alone() {
+    /// Copied from its entries, not column by column.
+    fn strided<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
+        assert!(matches!(block.layout_mut(), Layout::Strided(_)));
+        check(block);
+    }
     #[cfg(feature = "faer")]
     {
         let mut wide = ::faer::Mat::<f64>::zeros(17, 17);
-        check(&mut wide);
-        check(&mut wide.as_mut().reverse_rows_mut());
-        check(&mut wide.as_mut().reverse_cols_mut());
-        check(&mut wide.as_mut().transpose_mut().subrows_mut(2, 5));
+        strided(&mut wide);
+        strided(&mut wide.as_mut().reverse_rows_mut());
+        strided(&mut wide.as_mut().reverse_cols_mut());
+        strided(&mut wide.as_mut().transpose_mut().subrows_mut(2, 5));
     }
     #[cfg(feature = "ndarray")]
     {
         use ::ndarray::{s, Array2, ArrayViewMut2, ShapeBuilder};
         let mut wide = Array2::zeros((10, 40));
-        check(&mut *wide.slice_mut(s![1..;2, 3..37;2]));
-        check(&mut *wide.slice_mut(s![1..;-2, 4..38;-2]));
+        strided(&mut *wide.slice_mut(s![1..;2, 3..37;2]));
+        strided(&mut *wide.slice_mut(s![1..;-2, 4..38;-2]));
         let long = ONE_PASS + PASS + 3;
         let mut data = vec![0.0; long * 31];
         for strides in [[31, 2], [1, long + 1]] {
             let shape = [long, 15].strides(strides);
-            check(&mut *ArrayViewMut2::from_shape(shape, &mut data).unwrap());
+            strided(&mut *ArrayViewMut2::from_shape(shape, &mut data).unwrap());
         }
     }
     #[cfg(feature = "nalgebra")]
     {
         let mut wide = ::nalgebra::DMatrix::<f64>::zeros(12, 40);
-        check(&mut ::nalgebra::SMatrix::<f64, 5, 17>::zeros());
-        check(&mut wide.view_mut((1, 2), (5, 17)));
-        check(&mut wide.view_with_steps_mut((1, 2), (5, 17), (1, 1)));
+        strided(&mut ::nalgebra::SMatrix::<f64, 5, 17>::zeros());
+        strided(&mut wide.view_mut((1, 2), (5, 17)));
+        strided(&mut wide.view_with_steps_mut((1, 2), (5, 17), (1, 1)));
     }
 }
 
