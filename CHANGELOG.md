@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Pack::by_packs` runs a kernel from one pack into another, of any number of columns and other rows, as `by_packs` does in place; `Pack::by_packs_scratch` is what it takes.
+- `parallel::Disjoint::claims_by(batch)`: `claims` in batches of a length the caller chooses from each start, such as by the sets' work, so large neighbours are claimed apart and small sets still share a batch (aai-institute/approx-chol#629).
+
+### Fixed
+
+- A `log::Sink` may use rayon; it could deadlock the call it logs. Other threads no longer wait for it: lines they report while it writes queue up, and the thread that writes hands them over too, in the order as before and before the call returns. So a sink's panic may unwind through another thread than the one that reported the line, and a row may open before its scope's line comes (#138).
+- A `log::Sink` that panics on a scope's opening or closing line still gets the lines of the scopes beside it.
 
 ## [0.9.0] - 2026-12-23
 

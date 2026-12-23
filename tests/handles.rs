@@ -101,15 +101,15 @@ fn a_part_worth_many_units_fills_as_its_own_work_goes() {
     assert_eq!(done, [0, 5, 9, 10, 50, 90, 95]);
 }
 
-#[test]
-fn a_long_count_is_heard_about_a_thousand_times_and_to_its_last_unit() {
+// Counts a long count but for its last four units on `threads` threads, and returns what was heard.
+fn a_long_count_on(threads: usize) -> Vec<String> {
     let lines = Lines::default();
     let total = 1 << 20;
     let stopped = run(Control::listening(&lines), CALL, |call| {
         let steps = call.count(total, "steps");
-        std::thread::scope(|threads| {
-            for _ in 0..4 {
-                threads.spawn(|| (0..total / 4 - 1).for_each(|_| steps.advance(1)));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| (0..(total - 4) / threads).for_each(|_| steps.advance(1)));
             }
         });
         Err::<(), _>(Interruption::Requested)
@@ -118,7 +118,16 @@ fn a_long_count_is_heard_about_a_thousand_times_and_to_its_last_unit() {
     let heard = lines.heard();
     let last = format!("{} of {:?} steps", total - 4, Some(total));
     assert_eq!(heard.last(), Some(&last));
-    assert!((900..1100).contains(&heard.len()), "{}", heard.len());
+    heard
+}
+
+#[test]
+fn a_long_count_is_heard_about_a_thousand_times_and_to_its_last_unit() {
+    let heard = a_long_count_on(1).len();
+    assert!((900..1100).contains(&heard), "{heard}");
+    // What several threads count while the listener runs, it hears as one: how often is up to them.
+    let heard = a_long_count_on(4).len();
+    assert!(heard < 1100, "{heard}");
 }
 
 #[test]

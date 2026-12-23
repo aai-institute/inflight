@@ -395,32 +395,58 @@ impl<'x, I: ListedIndex, V> Disjoint<'x, I, V> {
         }
     }
 
-    /// Each set no one holds yet, by its index with its claim, claimed `batch` sets at a time (at
-    /// least one) as the last batch runs out; across every call, each set is handed out once.
+    /// Each set no one holds yet, by its index with its claim, taken `batch` sets at a time (at
+    /// least one) as the last batch runs out; across every call, no set is handed out twice. Run
+    /// the iterator to its end: dropped before, it leaves the rest of its batch to no one.
     pub fn claims(&self, batch: usize) -> impl Iterator<Item = (usize, Claim<'_, I, V>)> + '_ {
+        self.claims_by(move |_| batch)
+    }
+
+    /// [`claims`](Self::claims) in batches of a length the caller chooses, such as by the sets'
+    /// work: `batch(k)` sets from set `k` on, at least one and at most those left. `batch` should
+    /// be cheap and without side effects, as it runs again where another call takes set `k` first.
+    ///
+    /// ```
+    /// use inflight::parallel::{Disjoint, Partition, Set};
+    ///
+    /// // Two large sets before six small ones, and the items up to each set's end.
+    /// let ends = [40, 80, 81, 82, 83, 84, 85, 86];
+    /// let start = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
+    /// let runs = (0..8).map(|k| Set::Run { start: start(k), len: ends[k] - start(k) });
+    /// let partition = Partition::<u32>::new(86, Box::new([]), runs)?;
+    /// let mut x = [0; 86];
+    /// let x = Disjoint::new(&mut x, &partition);
+    ///
+    /// // Batches of at most 10 items or one set: each large set alone, the small ones together.
+    /// let batch = |k| ends[k..].partition_point(|&end| end <= start(k) + 10);
+    /// assert_eq!([0, 1, 2].map(batch), [0, 0, 6]);
+    /// assert_eq!(x.claims_by(batch).count(), 8);
+    /// # Ok::<(), inflight::parallel::PartitionError>(())
+    /// ```
+    pub fn claims_by(
+        &self,
+        batch: impl Fn(usize) -> usize,
+    ) -> impl Iterator<Item = (usize, Claim<'_, I, V>)> {
         let mut held = 0..0;
         std::iter::from_fn(move || {
             if held.is_empty() {
-                held = self.next_batch(batch)?;
+                held = self.next_batch(&batch)?;
             }
             let k = held.next()?;
             Some((k, self.claim(k)))
         })
     }
 
-    /// The next `batch` sets no one holds yet, at least one; `None` once every set is held.
-    fn next_batch(&self, batch: usize) -> Option<std::ops::Range<usize>> {
+    /// The next sets no one holds yet, `batch` of the first of them, at least that one; `None` once
+    /// every set is held.
+    fn next_batch(&self, batch: impl Fn(usize) -> usize) -> Option<std::ops::Range<usize>> {
         let len = self.partition.len();
-        let take = |start: usize| (start < len).then(|| start + batch.max(1).min(len - start));
+        let take = |start: usize| (start < len).then(|| start + batch(start).clamp(1, len - start));
         let mut start = self.next.load(Ordering::Relaxed);
         loop {
             let end = take(start)?;
-            match (self.next).compare_exchange_weak(
-                start,
-                end,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+            // Not the weak one, which would run `batch` again for nothing.
+            match (self.next).compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return Some(start..end),
                 Err(now) => start = now,
             }
@@ -563,6 +589,70 @@ mod tests {
         });
         assert_eq!(x, [1, 1, 1, 2, 5, 4, 2, 3, 3, 0]);
         assert_eq!(Disjoint::new(&mut x, &partition).claims(0).count(), 5);
+    }
+
+    /// Whatever `batch` answers, none or more than are left, a batch holds a set and stays inside
+    /// the partition.
+    #[rstest]
+    #[case::none(|_| 0, &[0, 1, 2, 3, 4])]
+    #[case::by_start(|k: usize| 3 - k.min(1), &[0, 3])]
+    #[case::more_than_left(|_| 4, &[0, 4])]
+    #[case::most(|_| usize::MAX, &[0])]
+    fn batches_hold_what_the_caller_asks(
+        #[case] batch: fn(usize) -> usize,
+        #[case] starts: &[usize],
+    ) {
+        let partition = partition();
+        let mut x = [0usize; 9];
+        let shared = Disjoint::new(&mut x, &partition);
+        let asked = std::cell::RefCell::new(vec![]);
+        let claims = shared.claims_by(|k| {
+            asked.borrow_mut().push(k);
+            batch(k)
+        });
+        assert!(claims.map(|(k, _)| k).eq(0..5));
+        assert_eq!(asked.into_inner(), starts);
+    }
+
+    /// Batches of one to seven sets, by where they start, on more threads than cores.
+    #[test]
+    fn sets_claimed_by_uneven_batches_are_each_claimed_once() {
+        const N: usize = 10_000;
+        let runs = (0..N).map(|start| Set::Run { start, len: 1 });
+        let partition = Partition::<u32>::new(N, Box::new([]), runs).expect("a partition");
+        crate::parallel::testing::assert_pool_independent(|| {
+            // Counted apart from the slice, whose writes a set claimed twice could lose.
+            let claimed: Vec<AtomicUsize> = (0..N).map(|_| AtomicUsize::new(0)).collect();
+            let mut x = vec![0u8; N];
+            let shared = Disjoint::new(&mut x, &partition);
+            rayon::scope(|s| {
+                for _ in 0..rayon::current_num_threads() {
+                    s.spawn(|_| {
+                        for (k, _) in shared.claims_by(|k| 1 + k / 7 % 7) {
+                            claimed[k].fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            assert!(claimed.into_iter().all(|times| times.into_inner() == 1));
+        });
+    }
+
+    /// Another call takes the first batch while this one's length is chosen: it starts after it.
+    #[test]
+    fn a_batch_lost_to_another_call_starts_past_it() {
+        let partition = partition();
+        let mut x = [0usize; 9];
+        let shared = Disjoint::new(&mut x, &partition);
+        let other = std::cell::RefCell::new(vec![]);
+        let claims = shared.claims_by(|k| {
+            if k == 0 {
+                (other.borrow_mut()).extend(shared.claims(2).take(2).map(|(k, _)| k));
+            }
+            3
+        });
+        assert!(claims.map(|(k, _)| k).eq(2..5));
+        assert_eq!(other.into_inner(), [0, 1]);
     }
 
     /// The gather is the serial loop and a scatter inverts it, under every budget and on pools of
