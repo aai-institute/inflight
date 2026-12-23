@@ -116,16 +116,35 @@ fn scratch_covers_every_width_the_plan_runs() {
 
 #[test]
 fn every_layout_gives_each_column_what_it_gets_alone() {
-    let cases = [1, 2, 7, 9, 20].into_iter();
-    for (count, packing) in cases.flat_map(|n| PACKINGS.map(|p| (n, p))) {
-        let mut slices = columns(5, count);
+    // In one pass over the rows, and in several.
+    let cases = [1, 2, 7, 9, 20]
+        .map(|n| (5, n))
+        .into_iter()
+        .chain([(ONE_PASS + PASS + 3, 15)]);
+    for ((rows, count), packing) in cases.flat_map(|n| PACKINGS.map(|p| (n, p))) {
+        let mut slices = columns(rows, count);
         let want = expected(&slices);
         run(&mut Columns::new(&mut slices).unwrap(), packing);
-        assert_eq!(slices, want, "Columns, {count}, {packing:?}");
+        assert_eq!(slices, want, "Columns, {rows} by {count}, {packing:?}");
 
-        let mut data: Vec<f64> = columns(5, count).concat();
-        run(&mut ColumnMajor::new(&mut data, 5).unwrap(), packing);
-        assert_eq!(data, want.concat(), "ColumnMajor, {count}, {packing:?}");
+        let mut data: Vec<f64> = columns(rows, count).concat();
+        run(&mut ColumnMajor::new(&mut data, rows).unwrap(), packing);
+        assert_eq!(
+            data,
+            want.concat(),
+            "ColumnMajor, {rows} by {count}, {packing:?}"
+        );
+
+        let mut data: Vec<f64> = columns(rows, count).concat();
+        run(
+            &mut Opaque(ColumnMajor::new(&mut data, rows).unwrap()),
+            packing,
+        );
+        assert_eq!(
+            data,
+            want.concat(),
+            "Opaque, {rows} by {count}, {packing:?}"
+        );
     }
     let mut rows: Vec<[f64; 3]> = (0..5)
         .map(|i| [i as f64, (100 + i) as f64, (200 + i) as f64])
@@ -154,8 +173,14 @@ fn unaligned_empty(buffer: &mut [std::mem::MaybeUninit<u8>]) -> &mut MemStack {
 
 #[test]
 fn zero_cells_ask_no_alignment() {
-    assert_eq!(copied::<f64>(0, true, 8, StackReq::EMPTY), StackReq::EMPTY);
-    assert_eq!(copied::<f64>(5, false, 0, StackReq::EMPTY), StackReq::EMPTY);
+    assert_eq!(
+        copied::<f64>(0, Via::Staged, [8, 8], StackReq::EMPTY),
+        StackReq::EMPTY
+    );
+    assert_eq!(
+        copied::<f64>(5, Via::Slices, [1, 1], StackReq::EMPTY),
+        StackReq::EMPTY
+    );
     for packing in PACKINGS {
         let bound = scratch_bound::<f64>(0, 20, packing, |_| StackReq::EMPTY);
         assert_eq!(bound, StackReq::EMPTY, "{packing:?}");
@@ -287,4 +312,101 @@ fn no_rows_run_no_kernel_in_any_layout() {
         by_packs(&mut empty, packing, unaligned_empty(&mut buffer), fails).unwrap();
         by_packs(&mut columns, packing, unaligned_empty(&mut buffer), fails).unwrap();
     }
+}
+
+#[test]
+fn a_block_of_one_column_runs_in_place_whatever_the_packing() {
+    // Padded to two, a copied column rides with a spare one; a block that is a pack does not.
+    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 16];
+    for packing in PACKINGS.into_iter().flat_map(|p| [p, p.up_to(2)]) {
+        let alone = |pack: PackMut<'_, f64>, _: &mut MemStack| match pack.width() {
+            1 => Ok(()),
+            width => Err(width),
+        };
+        by_packs(
+            &mut [1.0; 5][..],
+            packing,
+            unaligned_empty(&mut buffer),
+            alone,
+        )
+        .unwrap();
+    }
+}
+
+/// A caller's own block.
+struct Opaque<'a>(ColumnMajor<'a, f64>);
+
+impl MatrixMut<f64> for Opaque<'_> {
+    fn rows(&self) -> usize {
+        self.0.rows()
+    }
+    fn columns(&self) -> usize {
+        self.0.columns()
+    }
+    fn read_column(&self, column: usize, into: &mut [f64]) {
+        self.0.read_column(column, into);
+    }
+    fn write_column(&mut self, column: usize, from: &[f64]) {
+        self.0.write_column(column, from);
+    }
+}
+
+/// Hands `$each` the blocks of every library: rows, columns, either with gaps or backwards.
+#[cfg(any(feature = "faer", feature = "ndarray", feature = "nalgebra"))]
+macro_rules! library_blocks {
+    ($each:ident) => {
+        #[cfg(feature = "faer")]
+        {
+            let mut wide = ::faer::Mat::<f64>::zeros(17, 17);
+            $each(&mut wide);
+            $each(&mut wide.as_mut().reverse_rows_mut());
+            $each(&mut wide.as_mut().reverse_cols_mut());
+            $each(&mut wide.as_mut().transpose_mut().subrows_mut(2, 5));
+        }
+        #[cfg(feature = "ndarray")]
+        {
+            use ::ndarray::{s, Array2, ArrayViewMut2, ShapeBuilder};
+            let mut wide = Array2::zeros((10, 40));
+            $each(&mut *wide.slice_mut(s![1..;2, 3..37;2]));
+            $each(&mut *wide.slice_mut(s![1..;-2, 4..38;-2]));
+            let long = ONE_PASS + PASS + 3;
+            let mut data = vec![0.0; long * 31];
+            for strides in [[31, 2], [1, long + 1]] {
+                let shape = [long, 15].strides(strides);
+                $each(&mut *ArrayViewMut2::from_shape(shape, &mut data).unwrap());
+            }
+        }
+        #[cfg(feature = "nalgebra")]
+        {
+            let mut wide = ::nalgebra::DMatrix::<f64>::zeros(12, 40);
+            $each(&mut ::nalgebra::SMatrix::<f64, 5, 17>::zeros());
+            $each(&mut wide.view_mut((1, 2), (5, 17)));
+            $each(&mut wide.view_with_steps_mut((1, 2), (5, 17), (1, 1)));
+        }
+    };
+}
+
+#[cfg(any(feature = "faer", feature = "ndarray", feature = "nalgebra"))]
+#[test]
+fn library_blocks_give_each_column_what_it_gets_alone() {
+    fn check<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
+        let (rows, count) = (block.rows(), block.columns());
+        let filled = columns(rows, count);
+        for packing in PACKINGS {
+            (filled.iter().enumerate()).for_each(|(c, from)| block.write_column(c, from));
+            run(block, packing);
+            let mut got = vec![vec![0.0; rows]; count];
+            (got.iter_mut().enumerate()).for_each(|(c, to)| block.read_column(c, to));
+            assert_eq!(got, expected(&filled), "{rows} by {count}, {packing:?}");
+        }
+    }
+    library_blocks!(check);
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn entries_between_columns_are_left_alone() {
+    let mut wide = ::faer::Mat::<f64>::full(7, 17, 7.0);
+    run(&mut wide.as_mut().subrows_mut(0, 5), Packing::exact());
+    assert!((0..17).all(|c| wide[(5, c)] == 7.0 && wide[(6, c)] == 7.0));
 }

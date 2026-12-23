@@ -12,8 +12,11 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use dyn_stack::{MemStack, StackReq};
+
+use strided::{Layout, Separate, Strided};
 
 #[cfg(feature = "faer")]
 mod faer;
@@ -21,6 +24,7 @@ mod faer;
 mod nalgebra;
 #[cfg(feature = "ndarray")]
 mod ndarray;
+mod strided;
 
 pub use crate::with_width;
 
@@ -79,6 +83,7 @@ pub struct PackMut<'a, T> {
     width: usize,
 }
 
+#[inline]
 fn check(len: usize, width: usize) {
     assert!(
         width > 0 && len.is_multiple_of(width),
@@ -258,9 +263,8 @@ impl<'a, T, const K: usize> From<&'a mut [[T; K]]> for PackMut<'a, T> {
 ///
 /// It keeps its shape while borrowed; `read_column` copies one column into `into`, `write_column`
 /// copies `from` into one column and touches nothing else, and neither allocates. Each panics unless
-/// `column < columns()` and the slice has `rows()` entries. A layout that is a pack, or whose
-/// columns are slices of their own, says so through [`layout_mut`](Self::layout_mut), and
-/// [`by_packs`] reaches it where it is.
+/// `column < columns()` and the slice has `rows()` entries. [`by_packs`] reaches the entries of the
+/// blocks listed [above](self) where they are, and those of a type of your own through these two.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a block of columns of `{T}`",
     label = "not a `MatrixMut<{T}>`",
@@ -276,27 +280,11 @@ pub trait MatrixMut<T: Copy> {
     fn read_column(&self, column: usize, into: &mut [T]);
     /// Copies `from` into column `column`.
     fn write_column(&mut self, column: usize, from: &[T]);
-    /// What the layout lets [`by_packs`] reach where it is; [`Layout::Opaque`] unless stated.
+    /// Where the entries are; its type has no public name, so only this crate's blocks say.
+    #[doc(hidden)]
     fn layout_mut(&mut self) -> Layout<'_, T> {
         Layout::Opaque
     }
-    /// Column `column` as a slice of its own, for a block whose [`layout_mut`](Self::layout_mut)
-    /// is [`Layout::Slices`]: then it serves every column. Panics for any other block.
-    fn column_mut(&mut self, column: usize) -> &mut [T] {
-        let _ = column;
-        panic!("a block whose layout is not `Slices` has no column slices")
-    }
-}
-
-/// A block's layout, as far as [`by_packs`] can reach it in place.
-pub enum Layout<'a, T> {
-    /// The block is one pack: a slice, or rows of interleaved columns.
-    Pack(PackMut<'a, T>),
-    /// Each column is a slice of its own, of the block's rows, through
-    /// [`column_mut`](MatrixMut::column_mut).
-    Slices,
-    /// Neither: reached through `read_column` and `write_column` alone.
-    Opaque,
 }
 
 impl<T: Copy> MatrixMut<T> for [T] {
@@ -315,7 +303,7 @@ impl<T: Copy> MatrixMut<T> for [T] {
         self.copy_from_slice(from);
     }
     fn layout_mut(&mut self) -> Layout<'_, T> {
-        Layout::Pack(PackMut::new(self, 1))
+        Layout::Strided(PackMut::new(self, 1).into())
     }
 }
 
@@ -340,7 +328,7 @@ impl<T: Copy, const K: usize> MatrixMut<T> for [[T; K]] {
     fn layout_mut(&mut self) -> Layout<'_, T> {
         match K {
             0 => Layout::Opaque,
-            _ => Layout::Pack(PackMut::new(self.as_flattened_mut(), K)),
+            _ => Layout::Strided(PackMut::new(self.as_flattened_mut(), K).into()),
         }
     }
 }
@@ -364,9 +352,6 @@ where
     fn layout_mut(&mut self) -> Layout<'_, T> {
         self.as_mut_slice().layout_mut()
     }
-    fn column_mut(&mut self, column: usize) -> &mut [T] {
-        self.as_mut_slice().column_mut(column)
-    }
 }
 
 impl<T: Copy> MatrixMut<T> for PackMut<'_, T> {
@@ -387,7 +372,7 @@ impl<T: Copy> MatrixMut<T> for PackMut<'_, T> {
         scatter(from, self.data, self.width, column);
     }
     fn layout_mut(&mut self) -> Layout<'_, T> {
-        Layout::Pack(self.rb_mut())
+        Layout::Strided(self.rb_mut().into())
     }
 }
 
@@ -486,11 +471,7 @@ impl<T: Copy> MatrixMut<T> for ColumnMajor<'_, T> {
         self.data[column].copy_from_slice(from);
     }
     fn layout_mut(&mut self) -> Layout<'_, T> {
-        Layout::Slices
-    }
-    fn column_mut(&mut self, column: usize) -> &mut [T] {
-        let column = self.column(column);
-        &mut self.data[column]
+        Layout::of_columns(self.data, self.rows, self.count())
     }
 }
 
@@ -525,6 +506,12 @@ fn first_rows<T, C: AsRef<[T]>>(columns: &[C]) -> usize {
     columns.first().map_or(0, |column| column.as_ref().len())
 }
 
+impl<T, C: AsMut<[T]>> Separate<T> for Columns<'_, T, C> {
+    fn column(&mut self, column: usize) -> &mut [T] {
+        self.columns[column].as_mut()
+    }
+}
+
 impl<T: Copy, C: AsRef<[T]> + AsMut<[T]>> MatrixMut<T> for Columns<'_, T, C> {
     fn rows(&self) -> usize {
         first_rows(self.columns)
@@ -539,10 +526,7 @@ impl<T: Copy, C: AsRef<[T]> + AsMut<[T]>> MatrixMut<T> for Columns<'_, T, C> {
         self.columns[column].as_mut().copy_from_slice(from);
     }
     fn layout_mut(&mut self) -> Layout<'_, T> {
-        Layout::Slices
-    }
-    fn column_mut(&mut self, column: usize) -> &mut [T] {
-        self.columns[column].as_mut()
+        Layout::Slices(self)
     }
 }
 
@@ -633,39 +617,35 @@ impl Packing {
     }
 }
 
-/// How [`by_packs`] reaches a block: in place, or copied into packs.
-enum Route {
-    InPlace(usize),
-    Copied(Via),
-}
-
-/// Where a copied block's columns come from.
+/// How a copied block's columns are reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Via {
-    /// Its column slices.
+    /// Each is a slice, where one alone runs.
     Slices,
-    /// The rows of a pack too wide to run as it is, in chunks.
-    Rows,
+    /// Entry by entry, or in chunks of rows.
+    Entries,
     /// `read_column` and `write_column`, through a staging column.
     Staged,
 }
 
-/// How a block that is one pack of `width` columns is reached: in place up to `packing`'s
-/// widest pack, else copied in row chunks. No columns, as `[[T; 0]]` has, is no pack: it is
-/// copied, and copies nothing.
-fn route_pack(width: usize, packing: Packing) -> Route {
-    match width {
-        0 => Route::Copied(Via::Staged),
-        width if width <= packing.max_width => Route::InPlace(width),
-        _ => Route::Copied(Via::Rows),
-    }
+/// `block`'s rows, columns and layout.
+fn laid_out<T: Copy, M: MatrixMut<T> + ?Sized>(block: &mut M) -> (usize, usize, Layout<'_, T>) {
+    (block.rows(), block.columns(), block.layout_mut())
 }
 
-fn route<T: Copy, M: MatrixMut<T> + ?Sized>(block: &mut M, packing: Packing) -> Route {
-    match block.layout_mut() {
-        Layout::Pack(pack) => route_pack(pack.width(), packing),
-        Layout::Slices => Route::Copied(Via::Slices),
-        Layout::Opaque => Route::Copied(Via::Staged),
+/// How a block that is one pack of `width` columns is copied: `None`, in place, up to `packing`'s
+/// widest pack.
+fn route_pack(width: usize, packing: Packing) -> Option<Via> {
+    (width > packing.max_width).then_some(Via::Entries)
+}
+
+/// How a block is copied into packs, or `None` for one that is a pack and runs in place.
+fn route<T>(layout: &Layout<'_, T>, packing: Packing) -> Option<Via> {
+    match layout {
+        Layout::Strided(block) if block.is_pack() => route_pack(block.shape[1], packing),
+        Layout::Strided(block) if !block.has_columns() => Some(Via::Entries),
+        Layout::Strided(_) | Layout::Slices(_) => Some(Via::Slices),
+        Layout::Opaque => Some(Via::Staged),
     }
 }
 
@@ -677,28 +657,31 @@ fn cells<T>(count: usize) -> StackReq {
     }
 }
 
-/// What copying `rows` into packs up to `carved` columns wide takes, `kernels` being the kernel's,
-/// with a staging column first when `staged`.
-fn copied<T>(rows: usize, staged: bool, carved: usize, kernels: StackReq) -> StackReq {
+/// What copying `rows` into packs of `widths` takes, `kernels` being the kernel's.
+fn copied<T>(rows: usize, via: Via, widths: [usize; 2], kernels: StackReq) -> StackReq {
+    let (carved, staged) = carved(via, widths);
     let staging = cells::<T>(if staged { rows } else { 0 });
     let carved = cells::<T>(rows.saturating_mul(carved));
     staging.and(carved.and(kernels))
 }
 
-/// What copying `columns` columns of `rows` takes, reached `via`.
-fn copy_scratch<T>(
+/// What [`by_packs`] takes for `columns` columns of `rows`, copied `via` or in place.
+fn routed<T>(
     rows: usize,
     columns: usize,
-    via: Via,
+    via: Option<Via>,
     packing: Packing,
     kernel: impl Fn(usize) -> StackReq,
 ) -> StackReq {
-    if columns == 0 {
+    if rows == 0 || columns == 0 {
         return StackReq::EMPTY;
     }
-    let widths = widths(packing, columns);
+    let Some(via) = via else {
+        return kernel(columns);
+    };
+    let widths = widths(packing.packs(columns));
     let kernels = kernel(widths[0]).or(kernel(widths[1]));
-    copied::<T>(rows, via == Via::Staged, carved(via, widths), kernels)
+    copied::<T>(rows, via, widths, kernels)
 }
 
 /// What [`by_packs`] takes from its stack for `block` split as `packing`, `kernel(width)` being
@@ -708,14 +691,8 @@ pub fn scratch_for<T: Copy, M: MatrixMut<T> + ?Sized>(
     packing: Packing,
     kernel: impl Fn(usize) -> StackReq,
 ) -> StackReq {
-    let (rows, columns) = (block.rows(), block.columns());
-    if rows == 0 {
-        return StackReq::EMPTY;
-    }
-    match route(block, packing) {
-        Route::InPlace(width) => kernel(width),
-        Route::Copied(via) => copy_scratch::<T>(rows, columns, via, packing, kernel),
-    }
+    let (rows, columns, layout) = laid_out(block);
+    routed::<T>(rows, columns, route(&layout, packing), packing, kernel)
 }
 
 /// What [`by_packs`] takes from its stack for a block that is one pack of `rows` and `width`
@@ -728,13 +705,7 @@ pub fn pack_scratch<T>(
     packing: Packing,
     kernel: impl Fn(usize) -> StackReq,
 ) -> StackReq {
-    if rows == 0 {
-        return StackReq::EMPTY;
-    }
-    match route_pack(width, packing) {
-        Route::InPlace(width) => kernel(width),
-        Route::Copied(via) => copy_scratch::<T>(rows, width, via, packing, kernel),
-    }
+    routed::<T>(rows, width, route_pack(width, packing), packing, kernel)
 }
 
 /// What [`by_packs`] takes from its stack for any block of `rows` and at most `columns` split as
@@ -751,29 +722,24 @@ pub fn scratch_bound<T>(
         return StackReq::EMPTY;
     };
     let kernels = (1..=top).map(kernel).fold(StackReq::EMPTY, StackReq::or);
-    // The staging column and the packs: a pack too wide to run as it is copies without the
-    // staging column, and its last pack of one column takes the staging column's room.
-    copied::<T>(rows, true, widest([top, 0]), kernels)
+    copied::<T>(rows, Via::Staged, [top, top], kernels)
 }
 
-/// The widths of the first and the last pack for `columns`, the only two a plan has.
-fn widths(packing: Packing, columns: usize) -> [usize; 2] {
-    let mut plan = packing.packs(columns).map(|(width, _)| width);
+/// The widths of the first and the last pack of a plan, the only two it has.
+fn widths(plan: impl DoubleEndedIterator<Item = (usize, usize)>) -> [usize; 2] {
+    let mut plan = plan.map(|(width, _)| width);
     let first = plan.next().unwrap_or(0);
     [first, plan.next_back().unwrap_or(first)]
 }
 
-/// The widest of `widths` a pack is copied into, or 0 when each is a column alone.
-fn widest(widths: [usize; 2]) -> usize {
-    widths.into_iter().filter(|&w| w > 1).max().unwrap_or(0)
-}
-
-/// The columns of the widest pack carved from the stack for a copy `via`: a column alone runs in
-/// its slice or the staging column, except where rows are copied in chunks.
-fn carved(via: Via, widths: [usize; 2]) -> usize {
+/// The columns of the widest pack carved from the stack for a copy `via`, and whether a staging
+/// column is: a column alone runs in its slice when it has one.
+fn carved(via: Via, [first, last]: [usize; 2]) -> (usize, bool) {
+    let all = first.max(last);
     match via {
-        Via::Rows => widths[0].max(widths[1]),
-        Via::Slices | Via::Staged => widest(widths),
+        Via::Slices if all == 1 => (0, false),
+        Via::Slices | Via::Entries => (all, false),
+        Via::Staged => (all, all > 1),
     }
 }
 
@@ -792,7 +758,7 @@ fn carve<T: Default>(
 }
 
 /// Runs `kernel` on every column of `block`: the block itself when it is one pack no wider than
-/// `packing` allows, else packs split as `packing`, filled from its column slices or through
+/// `packing` allows, else packs split as `packing`, filled from its entries or through
 /// `read_column`, and written back. A column alone runs in its slice when it has one. `stack`
 /// holds at least [`scratch_for`] the block.
 ///
@@ -804,120 +770,152 @@ pub fn by_packs<T: Copy + Default, M: MatrixMut<T> + ?Sized, E>(
     stack: &mut MemStack,
     mut kernel: impl FnMut(PackMut<'_, T>, &mut MemStack) -> Result<(), E>,
 ) -> Result<(), E> {
-    let (rows, columns) = (block.rows(), block.columns());
-    if rows == 0 {
+    let (rows, columns, layout) = laid_out(block);
+    if rows == 0 || columns == 0 {
         return Ok(());
     }
-    let via = match route(block, packing) {
-        Route::InPlace(_) => match block.layout_mut() {
-            Layout::Pack(pack) => return kernel(pack, stack),
-            _ => unreachable!("a pack stays one while borrowed"),
-        },
-        Route::Copied(_) if columns == 0 => return Ok(()),
-        Route::Copied(via) => via,
-    };
-    let widths = widths(packing, columns);
-    let (mut data, stack) = carve::<T>(stack, rows.saturating_mul(carved(via, widths)));
-    let (mut column, stack) = carve::<T>(stack, if via == Via::Staged { rows } else { 0 });
-    let mut source = match via {
-        Via::Slices => Source::Slices(block),
-        Via::Staged => Source::Staged(block, column.as_deref_mut().unwrap_or_default()),
-        Via::Rows => match block.layout_mut() {
-            Layout::Pack(pack) => Source::Rows(pack),
-            _ => unreachable!("a pack stays one while borrowed"),
-        },
-    };
-    let data = data.as_deref_mut().unwrap_or_default();
-    let mut first = 0;
-    for (width, filled) in packing.packs(columns) {
-        if width == 1 && via != Via::Rows {
-            source.one(first, |x| kernel(x.into(), stack))?;
-        } else {
-            let mut pack = PackMut::new(&mut data[..rows * width], width);
-            source.fill(first, filled, &mut pack);
-            // The first pack's spare columns come in as `make_with` made them; a later one's hold
-            // what an earlier pack left.
-            if filled < width && first > 0 {
-                let rows = pack.data.chunks_exact_mut(width);
-                rows.for_each(|row| row[filled..].fill(T::default()));
-            }
-            kernel(pack.rb_mut(), stack)?;
-            source.drain(first, filled, &pack);
+    let via = route(&layout, packing);
+    let left = match layout {
+        Layout::Strided(block) if via.is_none() => {
+            let pack = block.into_pack();
+            // One column says so at compile time, as it does where it is copied from.
+            return match pack.width {
+                1 => kernel(PackMut::new(pack.data, 1), stack),
+                _ => kernel(pack, stack),
+            };
         }
-        first += filled;
+        Layout::Strided(block) => Held::Strided(block),
+        Layout::Slices(columns) => Held::Slices(columns),
+        Layout::Opaque => Held::Staged(block),
+    };
+    let via = via.expect("only a strided block is a pack");
+    in_turn(left, via, rows, packing.packs(columns), stack, kernel)
+}
+
+/// Runs `kernel` on the packs of `plan`, `block`'s columns in order, one after another: each copied
+/// in and, unless the kernel fails, back. A column alone runs in its slice when it has one.
+fn in_turn<T: Copy + Default, M: MatrixMut<T> + ?Sized, E>(
+    mut block: Held<'_, T, M>,
+    via: Via,
+    rows: usize,
+    plan: impl DoubleEndedIterator<Item = (usize, usize)> + Clone,
+    stack: &mut MemStack,
+    mut kernel: impl FnMut(PackMut<'_, T>, &mut MemStack) -> Result<(), E>,
+) -> Result<(), E> {
+    let (carved, staged) = carved(via, widths(plan.clone()));
+    let (mut data, stack) = carve::<T>(stack, rows.saturating_mul(carved));
+    let (mut staging, stack) = carve::<T>(stack, if staged { rows } else { 0 });
+    let data = data.as_deref_mut().unwrap_or_default();
+    let staging = staging.as_deref_mut().unwrap_or_default();
+    let mut first = 0;
+    for (width, filled) in plan {
+        let columns = first..first + filled;
+        first = columns.end;
+        let alone = match width {
+            1 => block.column(columns.start),
+            _ => None,
+        };
+        if let Some(alone) = alone {
+            kernel(PackMut::new(alone, 1), stack)?;
+            continue;
+        }
+        let mut pack = PackMut::new(&mut data[..rows * width], width);
+        // The first pack's spare columns come in as `carve` made them.
+        if filled < width && columns.start > 0 {
+            let rows = pack.data.chunks_exact_mut(width);
+            rows.for_each(|row| row[filled..].fill(T::default()));
+        }
+        block.copy(Way::In, columns.clone(), &mut pack, staging);
+        kernel(pack.rb_mut(), stack)?;
+        block.copy(Way::Out, columns, &mut pack, staging);
     }
     Ok(())
 }
 
-/// Where a copied block's columns come from.
-enum Source<'b, T, M: ?Sized> {
-    /// Its own slices: packs fill from them, a column alone runs where it is.
-    Slices(&'b mut M),
-    /// `read_column` and `write_column`, by way of a staging column.
-    Staged(&'b mut M, &'b mut [T]),
-    /// The block is itself a pack too wide to run: packs copy chunks of its rows.
-    Rows(PackMut<'b, T>),
+/// A copied block's columns.
+enum Held<'b, T, M: ?Sized> {
+    Strided(Strided<'b, T>),
+    Slices(&'b mut dyn Separate<T>),
+    /// Through `read_column` and `write_column`, by way of a staging column.
+    Staged(&'b mut M),
 }
 
-impl<T: Copy, M: MatrixMut<T> + ?Sized> Source<'_, T, M> {
-    /// Copies columns `first..first + filled` into the first `filled` columns of `pack`.
-    fn fill(&mut self, first: usize, filled: usize, pack: &mut PackMut<'_, T>) {
-        if let Self::Rows(rows) = self {
-            let from = rows.data.chunks_exact(rows.width);
-            let to = pack.data.chunks_exact_mut(pack.width);
-            from.zip(to)
-                .for_each(|(from, to)| to[..filled].copy_from_slice(&from[first..first + filled]));
-            return;
-        }
-        for j in 0..filled {
-            match self {
-                Self::Slices(slices) => pack.write_column(j, slices.column_mut(first + j)),
-                Self::Staged(block, column) => {
-                    block.read_column(first + j, column);
-                    pack.write_column(j, column);
-                }
-                Self::Rows(_) => unreachable!("copied in row chunks above"),
-            }
-        }
-    }
-    /// Copies the first `filled` columns of `pack` back into columns `first..first + filled`.
-    fn drain(&mut self, first: usize, filled: usize, pack: &PackMut<'_, T>) {
-        if let Self::Rows(rows) = self {
-            let to = rows.data.chunks_exact_mut(rows.width);
-            let from = pack.data.chunks_exact(pack.width);
-            to.zip(from)
-                .for_each(|(to, from)| to[first..first + filled].copy_from_slice(&from[..filled]));
-            return;
-        }
-        for j in 0..filled {
-            match self {
-                Self::Slices(slices) => pack.read_column(j, slices.column_mut(first + j)),
-                Self::Staged(block, column) => {
-                    pack.read_column(j, column);
-                    block.write_column(first + j, column);
-                }
-                Self::Rows(_) => unreachable!("copied in row chunks above"),
-            }
-        }
-    }
-    /// Runs `f` on column `column` alone; a staged column is written back only on success. Not
-    /// for [`Rows`](Self::Rows), whose columns ride in packs of every width.
-    fn one<E>(
-        &mut self,
-        column: usize,
-        f: impl FnOnce(&mut [T]) -> Result<(), E>,
-    ) -> Result<(), E> {
+/// Whether a pack is copied in from its block, or out to it.
+#[derive(Clone, Copy)]
+enum Way {
+    In,
+    Out,
+}
+
+impl<T: Copy, M: MatrixMut<T> + ?Sized> Held<'_, T, M> {
+    /// Column `column`, if it is a slice.
+    fn column(&mut self, column: usize) -> Option<&mut [T]> {
         match self {
-            Self::Slices(slices) => f(slices.column_mut(column)),
-            Self::Staged(block, staging) => {
-                block.read_column(column, staging);
-                f(staging)?;
-                block.write_column(column, staging);
-                Ok(())
-            }
-            Self::Rows(_) => unreachable!("rows are copied in packs of any width"),
+            Self::Strided(block) => block.column(column),
+            Self::Slices(slices) => Some(slices.column(column)),
+            Self::Staged(_) => None,
         }
     }
+
+    /// Copies `columns` in to `pack`'s first, or back out.
+    fn copy(
+        &mut self,
+        way: Way,
+        columns: Range<usize>,
+        pack: &mut PackMut<'_, T>,
+        staging: &mut [T],
+    ) {
+        if let (Self::Staged(block), 1) = (&mut *self, pack.width) {
+            return match way {
+                Way::In => block.read_column(columns.start, pack.data),
+                Way::Out => block.write_column(columns.start, pack.data),
+            };
+        }
+        let all = pack.rows();
+        let mut to = Strided::from(pack.rb_mut());
+        let mut copy = |rows, block: &mut Strided<'_, T>, from: Range<usize>, j| match way {
+            Way::In => block.copy_to(rows, from, &mut to, j),
+            Way::Out => to.copy_to(rows, j..j + from.len(), block, from.start),
+        };
+        match self {
+            Self::Strided(block) => {
+                passes(all).for_each(|rows| copy(rows, block, columns.clone(), 0));
+            }
+            Self::Slices(slices) => passes(all).for_each(|rows| {
+                for (j, c) in columns.clone().enumerate() {
+                    let mut column = PackMut::from(slices.column(c)).into();
+                    copy(rows.clone(), &mut column, 0..1, j);
+                }
+            }),
+            Self::Staged(block) => {
+                for (j, c) in columns.enumerate() {
+                    if let Way::In = way {
+                        block.read_column(c, staging);
+                    }
+                    copy(0..all, &mut PackMut::from(&mut *staging).into(), 0..1, j);
+                    if let Way::Out = way {
+                        block.write_column(c, staging);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rows of a long pack that every column passes over before the next: 256 of 8 `f64` fit in 16 kB
+/// of cache, where a pass per column over the whole pack loads it from memory each time.
+const PASS: usize = 256;
+
+/// Rows up to which a pack is copied in one pass: 1,000 took 9% longer in passes, by a kernel of
+/// one sweep, while 2,000 and more took less.
+const ONE_PASS: usize = 4 * PASS;
+
+/// The rows of a pack of `rows` in runs that each fit in cache.
+fn passes(rows: usize) -> impl Iterator<Item = Range<usize>> {
+    let pass = if rows > ONE_PASS { PASS } else { rows.max(1) };
+    (0..rows)
+        .step_by(pass)
+        .map(move |first| first..rows.min(first + pass))
 }
 
 /// Test aid: panics unless `apply` from `n_in` rows to `n_out` on `k` columns gives each column the

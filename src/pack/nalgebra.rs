@@ -1,9 +1,7 @@
-//! nalgebra's matrices and views, of any shape and strides, as blocks reached through
-//! `read_column` and `write_column`. A contiguous owned matrix skips the copy as
-//! `ColumnMajor::new(m.as_mut_slice(), m.nrows())`, a vector as `m.as_mut_slice()`. nalgebra's
+//! nalgebra's matrices and views, of any shape and strides, as blocks. nalgebra's
 //! inherent `rows` and `columns` shadow the trait's: call `MatrixMut::rows(&m)`.
 
-use super::MatrixMut;
+use super::{Layout, MatrixMut};
 
 impl<T, R, C, S> MatrixMut<T> for nalgebra::Matrix<T, R, C, S>
 where
@@ -26,5 +24,8 @@ where
     }
     fn write_column(&mut self, column: usize, from: &[T]) {
         self.column_mut(column).copy_from_slice(from);
+    }
+    fn layout_mut(&mut self) -> Layout<'_, T> {
+        Layout::of_nalgebra(self)
     }
 }
