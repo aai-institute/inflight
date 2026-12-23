@@ -196,8 +196,7 @@ impl<T: Copy + Default> Pack<'_, T> {
         if self.width <= packing.max_width {
             return kernel(self, y, stack);
         }
-        let [first, last] = widths(packing.packs(self.width));
-        let widest = first.max(last);
+        let widest = carved(Via::Entries, widths(packing.packs(self.width)));
         let (mut from, stack) = stack.make_with(self.rows() * widest, |_| T::default());
         let (mut to, stack) = stack.make_with(y.rows() * widest, |_| T::default());
         let mut column = 0;

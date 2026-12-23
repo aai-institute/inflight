@@ -292,13 +292,11 @@ fn packs_split_between_an_input_and_an_output() {
         for width in 1..=12 {
             assert_columns_alone(width, 5, 3, scratch, |x, y, stack| {
                 let columns = x.width();
-                let plan: Vec<_> = match columns {
-                    ..=4 => vec![(columns, columns)],
-                    _ => packing.packs(columns).collect(),
-                };
-                let mut plan = plan.into_iter();
+                let mut plan = packing.packs(columns);
                 x.by_packs(y, packing, stack, |x, y, stack| {
-                    let (k, filled) = plan.next().expect("no more packs than the plan");
+                    let (width, filled) = plan.next().expect("no more packs than the plan");
+                    // Padded, a pack of three runs as it is.
+                    let k = width.min(columns);
                     assert_eq!((x.width(), x.rows(), y.rows()), (k, 5, 3));
                     let (mut sum, _) = stack.make_with(k, |_| 0.0);
                     for row in x.as_flat().chunks_exact(k) {
