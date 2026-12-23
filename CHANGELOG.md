@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A `Listen::progress`, or a closure given to `Tally::on_progress`, may use rayon; it could deadlock the call it hears. Other threads no longer wait for it, so a slow one may skip counts, but never the last (#132).
+- A `Listen::progress`, or a closure given to `Tally::on_progress`, may use rayon; it could deadlock the call it hears. Other threads no longer wait for it: what they count while it runs, it hears next as one count, so it hears fewer of them, but always the last (#132).
 
 ## [0.8.1] - 2026-12-22
 
