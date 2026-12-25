@@ -11,7 +11,7 @@ use super::{
     bound, by_packs, in_turn, laid_out, route, routed, scratch_bound, scratch_for, Columns, Held,
     Layout, MatrixMut, PackMut, Packing, Via,
 };
-use crate::parallel::{Pieces, Regions, Threads};
+use crate::parallel::{Pieces, Regions, Split as _, Threads};
 
 /// Several of a block's packs at once, on a budget of threads: [`by_packs`] split over tasks.
 ///
@@ -37,6 +37,8 @@ pub struct ParallelPacks<S> {
     packing: Packing,
     threads: Threads,
     max_packs: usize,
+    /// How many of a block's first packs share the budget; the rest follow in turn.
+    first: usize,
     scratch: S,
 }
 
@@ -49,6 +51,7 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
             packing,
             threads,
             max_packs: usize::MAX,
+            first: usize::MAX,
             scratch,
         }
     }
@@ -60,6 +63,21 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         assert!(packs > 0, "one pack runs at a time or more");
         Self {
             max_packs: packs,
+            ..self
+        }
+    }
+
+    /// Only a block's first `packs` share the budget, all of them unless told otherwise; the rest
+    /// run after them, one after another, each on all of it. That is for a kernel that uses threads
+    /// itself, where a last round of few packs would leave some idle: of five packs on four
+    /// threads, the first four run at once and the fifth on all four.
+    ///
+    /// [`with_max_packs`](Self::with_max_packs) limits how many of these first packs run at a
+    /// time. Fewer than 2 run every pack one after another.
+    #[must_use]
+    pub fn with_first_packs(self, packs: usize) -> Self {
+        Self {
+            first: packs,
             ..self
         }
     }
@@ -94,7 +112,8 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
     /// Runs `kernel` on every column of `block` as [`by_packs`] does, several packs at once, each
     /// told its share of the budget. They run one after another, each told all of it, if there are
     /// fewer than two, if `block` is of a type of your own, whose columns cannot be split, or if
-    /// `stack` has no room for two.
+    /// `stack` has no room for two. Those past [`with_first_packs`](Self::with_first_packs) always do,
+    /// after the others.
     ///
     /// The columns get `by_packs`'s bits from a `kernel` whose result depends on neither its budget,
     /// nor the scratch left to it, nor the order of the packs.
@@ -120,15 +139,23 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         if let Some((via, region, count, each)) = self.regions(&laid_out) {
             let regions = Regions::fitting(stack, region, count);
             if regions.count() > 1 {
-                return halved(laid_out, via, self.packing, regions, stack, told(each));
+                return self.halved(
+                    laid_out,
+                    via,
+                    regions,
+                    stack,
+                    told(each),
+                    told(self.threads),
+                );
             }
         }
         let Ok(()) = by_packs(block, self.packing, stack, told(self.threads));
     }
 
-    /// How many of `packs` run at once, and the budget each gets; `None` for fewer than two.
+    /// How many of a block's `packs` run at once, and the budget each gets; `None` for fewer than
+    /// two.
     fn share(&self, packs: usize) -> Option<(usize, Threads)> {
-        let most = self.max_packs.min(packs);
+        let most = self.max_packs.min(self.first).min(packs);
         if most < 2 {
             return None; // The pool is asked only where two packs could share it.
         }
@@ -152,46 +179,55 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         // Two that overflow, whose alignment is 0, fit no stack.
         (region.array(2).align_bytes() > 0).then_some((via, region, count, each))
     }
-}
 
-/// Runs `kernel` on the packs, two or more, of a block of these rows, columns and layout, on
-/// `regions` of `stack`, a task to each.
-fn halved<T: Copy + Default + Send>(
-    (rows, columns, layout): (usize, usize, Layout<'_, T>),
-    via: Via,
-    packing: Packing,
-    regions: Regions,
-    stack: &mut MemStack,
-    kernel: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible> + Sync,
-) {
-    let plan = packing.packs(columns);
-    let ends = plan.clone().scan(0, |end, (_, filled)| {
-        *end += filled;
-        Some(*end)
-    });
-    let starts: Vec<usize> = std::iter::once(0).chain(ends).collect();
-    let all = 0..plan.len();
-    // Each task carves in its own region, so it is the first to touch the memory.
-    let run = |block: Held<'_, T, [T]>, packs: Range<usize>, stack: &mut MemStack| {
-        let plan = plan.clone().skip(packs.start).take(packs.len());
-        let Ok(()) = in_turn(block, via, rows, plan, stack, &kernel);
-    };
-    match layout {
-        Layout::Strided(block) => {
-            let packs = (Pieces::new(block, &starts), all);
-            regions.run_parts(stack, packs, |(block, packs), stack| {
-                run(Held::Strided(block.into_inner()), packs, stack);
-            });
-        }
-        Layout::Slices(block) => {
-            let mut slices = block.all();
-            let packs = (Pieces::new(&mut slices[..], &starts), all);
-            regions.run_parts(stack, packs, |(slices, packs), stack| {
-                let mut slices = Columns::new(slices.into_inner()).expect("slices of one length");
-                run(Held::Slices(&mut slices), packs, stack);
-            });
-        }
-        Layout::Opaque => unreachable!("an opaque block has no regions"),
+    /// Runs `at_once` on the first packs, two or more, of a block of these rows, columns and
+    /// layout, on `regions` of `stack`, a task to each; then `after` on the rest in turn.
+    fn halved<T: Copy + Default + Send>(
+        &self,
+        (rows, columns, layout): (usize, usize, Layout<'_, T>),
+        via: Via,
+        regions: Regions,
+        stack: &mut MemStack,
+        at_once: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible> + Sync,
+        after: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible>,
+    ) {
+        let plan = self.packing.packs(columns);
+        let first = self.first.min(plan.len());
+        let ends = plan.clone().take(first).scan(0, |end, (_, filled)| {
+            *end += filled;
+            Some(*end)
+        });
+        let starts: Vec<usize> = std::iter::once(0).chain(ends).collect();
+        let (mid, packs) = (starts[first], 0..first);
+        // Each task carves in its own region, so it is the first to touch the memory.
+        let run = |block: Held<'_, T, [T]>, packs: Range<usize>, stack: &mut MemStack| {
+            let plan = plan.clone().skip(packs.start).take(packs.len());
+            let Ok(()) = in_turn(block, via, rows, plan, stack, &at_once);
+        };
+        let (mut slices, mut last_slices);
+        let rest: Held<'_, T, [T]> = match layout {
+            Layout::Strided(block) => {
+                let (block, rest) = block.split_at(mid);
+                let parts = (Pieces::new(block, &starts), packs);
+                regions.run_parts(stack, parts, |(block, packs), stack| {
+                    run(Held::Strided(block.into_inner()), packs, stack);
+                });
+                Held::Strided(rest)
+            }
+            Layout::Slices(block) => {
+                slices = block.all();
+                let (block, rest) = slices.split_at_mut(mid);
+                let parts = (Pieces::new(block, &starts), packs);
+                regions.run_parts(stack, parts, |(block, packs), stack| {
+                    let mut block = Columns::new(block.into_inner()).expect("slices of one length");
+                    run(Held::Slices(&mut block), packs, stack);
+                });
+                last_slices = Columns::new(rest).expect("slices of one length");
+                Held::Slices(&mut last_slices)
+            }
+            Layout::Opaque => unreachable!("an opaque block has no regions"),
+        };
+        let Ok(()) = in_turn(rest, via, rows, plan.skip(first), stack, after);
     }
 }
 
@@ -232,16 +268,16 @@ mod tests {
 
     /// `block`, filled column by column, comes to the same as its columns alone do in turn, on
     /// `room` or else what the plan asks for, with a budget of four in a pool of four: each pack
-    /// of the plan once, told `each`.
+    /// of the plan once, the `first` told `each` and the rest all four.
     fn check<M: MatrixMut<f64> + ?Sized + Send>(
         block: &mut M,
         packing: Packing,
-        most: usize,
+        [most, first]: [usize; 2],
         room: Option<StackReq>,
         each: Option<usize>,
     ) {
         let (rows, columns) = (block.rows(), block.columns());
-        let label = format!("{rows} by {columns}, {packing:?}, {most} at once");
+        let label = format!("{rows} by {columns}, {packing:?}, {most} at once of {first}");
         let mut want = slices(rows, columns);
         (want.iter().enumerate()).for_each(|(c, from)| block.write_column(c, from));
         let mut alone = Columns::new(&mut want).unwrap();
@@ -254,18 +290,21 @@ mod tests {
 
         let ran = Mutex::new(Vec::new());
         in_pool(4, || {
-            let at_once = ParallelPacks::new(packing, count(4), need).with_max_packs(most);
+            let at_once = ParallelPacks::new(packing, count(4), need)
+                .with_max_packs(most)
+                .with_first_packs(first);
             let mut buffer = MemBuffer::new(room.unwrap_or_else(|| at_once.scratch_for(block)));
             at_once.run(block, MemStack::new(&mut buffer), |pack, threads, stack| {
                 lock(&ran).push((pack.width(), threads));
                 kernel(pack, threads, stack);
             });
         });
-        let at_once = most.min(4).min(packing.packs(columns).len()).max(1);
-        let each = count(each.unwrap_or(4 / at_once));
+        let shared = first.min(packing.packs(columns).len());
+        let each = each.unwrap_or(4 / most.min(4).min(shared).max(1));
+        let told = |p| count(if p < shared { each } else { 4 });
         let mut ran = ran.into_inner().unwrap();
         ran.sort_by_key(|&(width, _)| std::cmp::Reverse(width));
-        let plan = packing.packs(columns).map(|(width, _)| (width, each));
+        let plan = (packing.packs(columns).enumerate()).map(|(p, (width, _))| (width, told(p)));
         assert_eq!(ran, plan.collect::<Vec<_>>(), "{label}");
         let mut got = vec![vec![0.0; rows]; columns];
         (got.iter_mut().enumerate()).for_each(|(c, to)| block.read_column(c, to));
@@ -283,6 +322,7 @@ mod tests {
         #[case] rows: usize,
         #[case] columns: usize,
         #[values(1, 2, 3, 7)] most: usize,
+        #[values(0, 1, 2, 3, 4, usize::MAX)] first: usize,
     ) {
         let mut data = vec![0.0; rows * columns];
         for packing in PACKINGS
@@ -290,12 +330,12 @@ mod tests {
             .flat_map(|p| [p, p.up_to(1), p.up_to(3)])
         {
             let mut by_row = PackMut::new(&mut data, columns);
-            check(&mut by_row, packing, most, None, None);
+            check(&mut by_row, packing, [most, first], None, None);
             let mut by_column = ColumnMajor::new(&mut data, rows).unwrap();
-            check(&mut by_column, packing, most, None, None);
+            check(&mut by_column, packing, [most, first], None, None);
             let mut own = slices(rows, columns);
             let mut own = Columns::new(&mut own).unwrap();
-            check(&mut own, packing, most, None, None);
+            check(&mut own, packing, [most, first], None, None);
         }
     }
 
@@ -327,8 +367,8 @@ mod tests {
         let mut block = ColumnMajor::new(&mut data, 5).unwrap();
         let packing = Packing::exact();
         let room = scratch_for::<f64, _>(&mut block, packing, |w| need(w, count(4)));
-        check(&mut block, packing, 4, Some(room), Some(4));
-        check(&mut Opaque(block), packing, 4, None, Some(4));
+        check(&mut block, packing, [4, usize::MAX], Some(room), Some(4));
+        check(&mut Opaque(block), packing, [4, usize::MAX], None, Some(4));
     }
 
     /// Of every block no wider; each pack then has its room.
@@ -341,13 +381,16 @@ mod tests {
     fn the_bound_covers_every_narrower_block(
         #[case] kernel: fn(usize, Threads) -> StackReq,
         #[values(2, 4, 8)] most: usize,
+        #[values(2, 3, usize::MAX)] first: usize,
     ) {
         in_pool(8, || {
             for packing in PACKINGS
                 .into_iter()
                 .flat_map(|p| [p, p.up_to(1), p.up_to(3)])
             {
-                let at_once = ParallelPacks::new(packing, count(8), kernel).with_max_packs(most);
+                let at_once = ParallelPacks::new(packing, count(8), kernel)
+                    .with_max_packs(most)
+                    .with_first_packs(first);
                 for widest in [1, 8, 9, 17, 32, 40] {
                     let mut buffer = MemBuffer::new(at_once.scratch_bound::<f64>(5, widest));
                     let stack = MemStack::new(&mut buffer);

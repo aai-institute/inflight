@@ -118,7 +118,7 @@ pub fn solve<M: MatrixMut<f64> + ?Sized>(lower: &[f64], block: &mut M, threads: 
 
 The columns get the same bits as with `by_packs`, if your kernel's result depends on neither its threads, nor how much scratch it is left, nor the order of the packs. You decide when it pays: waking other threads costs some microseconds, so ask for [`.with_max_packs(1)`](crate::pack::ParallelPacks::with_max_packs) when a block is small.
 
-- **For a kernel that can use threads itself,** pass on the budget it is told: its share while packs run at once, all of it while they run in turn.
+- **For a kernel that can use threads itself,** pass on the budget it is told: its share while packs run at once, all of it while they run in turn. Where the last packs are too few to keep every thread busy, [`.with_first_packs(n)`](crate::pack::ParallelPacks::with_first_packs) runs only the first `n` at once, and the rest after them on all of it.
 - **For a matrix type of your own,** the packs run in turn. To run them at once, pass its data as one of the blocks above.
 - **For a kernel that can fail,** use `by_packs`: this one has no error to return.
 
