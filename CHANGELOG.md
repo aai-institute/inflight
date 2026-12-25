@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-25
+
 ### Changed
 
-- `pack::ParallelPacks`: a thread takes the next pack whenever it is done with one. Packs were dealt out beforehand, so five on four threads put two full ones on one thread and the short last one on another.
+- `pack::ParallelPacks`: a thread takes the next pack whenever it is done with one. Packs were dealt out beforehand, so five packs on four threads took as long as two one after another (#148).
 
 ## [0.9.2] - 2026-12-25
 
@@ -256,7 +258,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/aai-institute/inflight/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/aai-institute/inflight/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/aai-institute/inflight/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/aai-institute/inflight/compare/v0.8.1...v0.9.0
