@@ -1,9 +1,8 @@
-//! Several of a block's packs at once: the stack and the packs with their columns halved together
-//! until each task has its own, which it runs one after another as [`by_packs`] does.
+//! Several of a block's packs at once: each task has a region of the stack and takes the next pack,
+//! with its columns, whenever it is done with one, which it runs as [`by_packs`] does.
 
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
-use std::ops::Range;
 
 use dyn_stack::{MemStack, StackReq};
 
@@ -13,7 +12,8 @@ use super::{
 };
 use crate::parallel::{Pieces, Regions, Split as _, Threads};
 
-/// Several of a block's packs at once, on a budget of threads: [`by_packs`] split over tasks.
+/// Several of a block's packs at once, on a budget of threads: [`by_packs`] split over tasks, which
+/// take the packs in order, each the next whenever it is done with one.
 ///
 /// It holds what sizing a stack and running on it must agree on: the packing, the budget, and what
 /// the kernel takes, `scratch(width, threads)` for a pack of `width` on `threads`.
@@ -139,7 +139,7 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         if let Some((via, region, count, each)) = self.regions(&laid_out) {
             let regions = Regions::fitting(stack, region, count);
             if regions.count() > 1 {
-                return self.halved(
+                return self.at_once(
                     laid_out,
                     via,
                     regions,
@@ -182,7 +182,7 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
 
     /// Runs `at_once` on the first packs, two or more, of a block of these rows, columns and
     /// layout, on `regions` of `stack`, a task to each; then `after` on the rest in turn.
-    fn halved<T: Copy + Default + Send>(
+    fn at_once<T: Copy + Default + Send>(
         &self,
         (rows, columns, layout): (usize, usize, Layout<'_, T>),
         via: Via,
@@ -198,29 +198,29 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
             Some(*end)
         });
         let starts: Vec<usize> = std::iter::once(0).chain(ends).collect();
-        let (mid, packs) = (starts[first], 0..first);
+        let mid = starts[first];
         // Each task carves in its own region, so it is the first to touch the memory.
-        let run = |block: Held<'_, T, [T]>, packs: Range<usize>, stack: &mut MemStack| {
-            let plan = plan.clone().skip(packs.start).take(packs.len());
+        let run = |block: Held<'_, T, [T]>, pack: usize, stack: &mut MemStack| {
+            let plan = plan.clone().skip(pack).take(1);
             let Ok(()) = in_turn(block, via, rows, plan, stack, &at_once);
         };
         let (mut slices, mut last_slices);
         let rest: Held<'_, T, [T]> = match layout {
             Layout::Strided(block) => {
                 let (block, rest) = block.split_at(mid);
-                let parts = (Pieces::new(block, &starts), packs);
-                regions.run_parts(stack, parts, |(block, packs), stack| {
-                    run(Held::Strided(block.into_inner()), packs, stack);
+                let packs = Pieces::new(block, &starts);
+                regions.run_items(stack, packs, |pack, block, stack| {
+                    run(Held::Strided(block), pack, stack);
                 });
                 Held::Strided(rest)
             }
             Layout::Slices(block) => {
                 slices = block.all();
                 let (block, rest) = slices.split_at_mut(mid);
-                let parts = (Pieces::new(block, &starts), packs);
-                regions.run_parts(stack, parts, |(block, packs), stack| {
-                    let mut block = Columns::new(block.into_inner()).expect("slices of one length");
-                    run(Held::Slices(&mut block), packs, stack);
+                let packs = Pieces::new(block, &starts);
+                regions.run_items(stack, packs, |pack, block, stack| {
+                    let mut block = Columns::new(block).expect("slices of one length");
+                    run(Held::Slices(&mut block), pack, stack);
                 });
                 last_slices = Columns::new(rest).expect("slices of one length");
                 Held::Slices(&mut last_slices)

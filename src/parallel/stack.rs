@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dyn_stack::{MemStack, StackReq};
 
+use super::split::in_order;
 use super::{pool, Pieces, Split};
 
 /// One workspace per piece, side by side on a stack, each on one alignment: a cache line, or the
@@ -96,40 +97,40 @@ impl Regions {
 
     /// `work` on each region carved from `stack`, each on a task of its own.
     pub fn run(&self, stack: &mut MemStack, work: impl Fn(&mut MemStack) + Sync) {
-        self.run_parts(stack, 0..self.count, |_, stack| work(stack));
+        split(stack, *self, &work);
     }
 
-    /// As [`run`](Self::run), each region with a run of `input`'s items, in order, as even as they go.
-    pub(crate) fn run_parts<P: Split>(
+    /// As [`run`](Self::run), on `input`'s items, each with its place: a task takes the next whenever
+    /// it is done with one, so none idles while items are left.
+    pub(crate) fn run_items<P: Split>(
         &self,
         stack: &mut MemStack,
         input: P,
-        work: impl Fn(P, &mut MemStack) + Sync,
+        work: impl Fn(usize, P::Item, &mut MemStack) + Sync,
     ) {
-        split(stack, input, *self, &work);
+        let claim = in_order(input);
+        self.run(stack, |stack| {
+            while let Some((i, item)) = claim() {
+                work(i, item, stack);
+            }
+        });
     }
 }
 
-fn split<P: Split>(
+fn split(
     stack: &mut MemStack,
-    input: P,
     Regions { region, count }: Regions,
-    work: &(impl Fn(P, &mut MemStack) + Sync),
+    work: &(impl Fn(&mut MemStack) + Sync),
 ) {
     if count == 1 {
-        return work(input, stack);
+        return work(stack);
     }
     let left = count / 2;
     let carved = region.array(left);
     let (mine, rest) = stack.make_aligned_uninit::<u8>(carved.size_bytes(), carved.align_bytes());
-    // The first half starts now and the other once a thread takes it: an odd item rides in the
-    // first.
-    let items = input.n_items();
-    let first = items / count * left + (items % count * left).div_ceil(count);
-    let (my_input, rest_input) = input.split_at(first);
     let regions = |count| Regions { region, count };
-    let mine = || split(MemStack::new(mine), my_input, regions(left), work);
-    let rest = || split(rest, rest_input, regions(count - left), work);
+    let mut mine = || split(MemStack::new(mine), regions(left), work);
+    let mut rest = || split(rest, regions(count - left), work);
     if pool::left_behind() {
         mine();
         rest();
@@ -141,10 +142,14 @@ fn split<P: Split>(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     use dyn_stack::MemBuffer;
 
     use super::*;
+    use crate::observe::lock;
+    use crate::parallel::testing::in_pool;
 
     #[test]
     #[should_panic(expected = "a workspace overflows")]
@@ -166,6 +171,28 @@ mod tests {
         });
         assert_eq!(ran.into_inner(), 3);
         assert_eq!(Regions::fitting(stack, region, 2).count(), 2);
+    }
+
+    /// One of two tasks stays at the first item until the other has run the four after it.
+    #[test]
+    fn a_task_takes_the_items_another_is_too_slow_for() {
+        let region = StackReq::new::<f64>(1);
+        let mut buffer = MemBuffer::new(region.array(2));
+        let stack = MemStack::new(&mut buffer);
+        let regions = Regions::fitting(stack, region, 2);
+        let (done, all) = (Mutex::new(0), Condvar::new());
+        in_pool(2, || {
+            regions.run_items(stack, 0..5, |i, _, _| {
+                let mut done = lock(&done);
+                if i > 0 {
+                    *done += 1;
+                    return all.notify_all();
+                }
+                let limit = Duration::from_secs(10);
+                let waited = all.wait_timeout_while(done, limit, |done| *done < 4);
+                assert!(!waited.unwrap().1.timed_out(), "items wait for the first");
+            });
+        });
     }
 
     #[test]

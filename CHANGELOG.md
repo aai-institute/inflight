@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `pack::ParallelPacks`: a thread takes the next pack whenever it is done with one. Packs were dealt out beforehand, so five on four threads put two full ones on one thread and the short last one on another.
+
 ## [0.9.2] - 2026-12-25
 
 ### Added
