@@ -112,7 +112,8 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
     /// Runs `kernel` on every column of `block` as [`by_packs`] does, several packs at once, each
     /// told its share of the budget. They run one after another, each told all of it, if there are
     /// fewer than two, if `block` is of a type of your own, whose columns cannot be split, or if
-    /// `stack` has no room for two.
+    /// `stack` has no room for two. Those past [`with_first_packs`](Self::with_first_packs) always do,
+    /// after the others.
     ///
     /// The columns get `by_packs`'s bits from a `kernel` whose result depends on neither its budget,
     /// nor the scratch left to it, nor the order of the packs.
