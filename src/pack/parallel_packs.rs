@@ -1,5 +1,4 @@
-//! Several of a block's packs at once: each task has a region of the stack and takes the next pack,
-//! with its columns, whenever it is done with one, which it runs as [`by_packs`] does.
+//! Several of a block's packs at once, each task in its own region of the stack.
 
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -7,10 +6,10 @@ use std::num::NonZeroUsize;
 use dyn_stack::{MemStack, StackReq};
 
 use super::{
-    bound, by_packs, in_turn, laid_out, route, routed, scratch_bound, scratch_for, Columns, Held,
-    Layout, MatrixMut, PackMut, Packing, Via,
+    bound, by_packs, carve, carved, in_turn, laid_out, route, routed, scratch_bound, scratch_for,
+    Buffer, Columns, Held, Layout, MatrixMut, PackMut, Packing, Via,
 };
-use crate::parallel::{Pieces, Regions, Split as _, Threads};
+use crate::parallel::{Pieces, Regions, Split, Threads};
 
 /// Several of a block's packs at once, on a budget of threads: [`by_packs`] split over tasks, which
 /// take the packs in order, each the next whenever it is done with one.
@@ -69,7 +68,7 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
 
     /// Only a block's first `packs` share the budget, all of them unless told otherwise; the rest
     /// run after them, one after another, each on all of it. That is for a kernel that uses threads
-    /// itself, where a last round of few packs would leave some idle: of five packs on four
+    /// itself, where few packs left at the end would leave some idle: of five packs on four
     /// threads, the first four run at once and the fifth on all four.
     ///
     /// [`with_max_packs`](Self::with_max_packs) limits how many of these first packs run at a
@@ -180,55 +179,90 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         (region.array(2).align_bytes() > 0).then_some((via, region, count, each))
     }
 
-    /// Runs `at_once` on the first packs, two or more, of a block of these rows, columns and
-    /// layout, on `regions` of `stack`, a task to each; then `after` on the rest in turn.
+    /// Runs `kernel` on the first packs, two or more, of a block of these rows, columns and layout, a
+    /// task to each of `regions` of `stack`; then `after` on the rest in turn.
     fn at_once<T: Copy + Default + Send>(
         &self,
         (rows, columns, layout): (usize, usize, Layout<'_, T>),
         via: Via,
         regions: Regions,
         stack: &mut MemStack,
-        at_once: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible> + Sync,
+        kernel: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible> + Sync,
         after: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible>,
     ) {
         let plan = self.packing.packs(columns);
-        let first = self.first.min(plan.len());
-        let ends = plan.clone().take(first).scan(0, |end, (_, filled)| {
+        let ends = plan.clone().take(self.first).scan(0, |end, (_, filled)| {
             *end += filled;
             Some(*end)
         });
         let starts: Vec<usize> = std::iter::once(0).chain(ends).collect();
-        let mid = starts[first];
-        // Each task carves in its own region, so it is the first to touch the memory.
-        let run = |block: Held<'_, T, [T]>, pack: usize, stack: &mut MemStack| {
-            let plan = plan.clone().skip(pack).take(1);
-            let Ok(()) = in_turn(block, via, rows, plan, stack, &at_once);
+        let mid = starts[starts.len() - 1];
+        let nth = |pack| plan.clone().nth(pack).expect("a pack of the plan");
+        // No later pack is wider than the first a task takes.
+        let cells = |pack| rows.saturating_mul(carved(via, [nth(pack).0; 2]));
+        let run = |pack, mut block: Held<'_, T, [T]>, buffer: &mut Buffer<'_, T>, stack: &mut _| {
+            let (width, filled) = nth(pack);
+            let Ok(()) = buffer.run(&mut block, rows, 0..filled, width, stack, &mut &kernel);
         };
         let (mut slices, mut last_slices);
         let rest: Held<'_, T, [T]> = match layout {
             Layout::Strided(block) => {
                 let (block, rest) = block.split_at(mid);
                 let packs = Pieces::new(block, &starts);
-                regions.run_items(stack, packs, |pack, block, stack| {
-                    run(Held::Strided(block), pack, stack);
-                });
+                through_buffers(
+                    regions,
+                    stack,
+                    packs,
+                    cells,
+                    |pack, block, buffer, stack| {
+                        run(pack, Held::Strided(block), buffer, stack);
+                    },
+                );
                 Held::Strided(rest)
             }
             Layout::Slices(block) => {
                 slices = block.all();
                 let (block, rest) = slices.split_at_mut(mid);
                 let packs = Pieces::new(block, &starts);
-                regions.run_items(stack, packs, |pack, block, stack| {
-                    let mut block = Columns::new(block).expect("slices of one length");
-                    run(Held::Slices(&mut block), pack, stack);
-                });
+                through_buffers(
+                    regions,
+                    stack,
+                    packs,
+                    cells,
+                    |pack, block, buffer, stack| {
+                        let mut block = Columns::new(block).expect("slices of one length");
+                        run(pack, Held::Slices(&mut block), buffer, stack);
+                    },
+                );
                 last_slices = Columns::new(rest).expect("slices of one length");
                 Held::Slices(&mut last_slices)
             }
             Layout::Opaque => unreachable!("an opaque block has no regions"),
         };
-        let Ok(()) = in_turn(rest, via, rows, plan.skip(first), stack, after);
+        let rest_plan = plan.skip(self.first);
+        let Ok(()) = in_turn(rest, via, rows, rest_plan, stack, after);
     }
+}
+
+/// `run` on each of `packs`, a task to each of `regions`, which copies the packs it takes to one
+/// buffer, of `cells` for the first of them. It carves in its own region, so it is the first to touch
+/// the memory, and none where no pack is left.
+fn through_buffers<T: Copy + Default, P: Split>(
+    regions: Regions,
+    stack: &mut MemStack,
+    packs: P,
+    cells: impl Fn(usize) -> usize + Sync,
+    run: impl Fn(usize, P::Item, &mut Buffer<'_, T>, &mut MemStack) + Sync,
+) {
+    regions.run_items(stack, packs, |packs, stack| {
+        let mut packs = packs.peekable();
+        let Some(&(first, _)) = packs.peek() else {
+            return;
+        };
+        let (mut data, stack) = carve(stack, cells(first));
+        let mut buffer = Buffer::new(data.as_deref_mut().unwrap_or_default());
+        packs.for_each(|(pack, block)| run(pack, block, &mut buffer, stack));
+    });
 }
 
 #[cfg(test)]
@@ -337,6 +371,33 @@ mod tests {
             let mut own = Columns::new(&mut own).unwrap();
             check(&mut own, packing, [most, first], None, None);
         }
+    }
+
+    /// Of two full packs and one padded, one task takes the first and stays at it until the other has
+    /// run both others through one buffer: the spare column holds nothing of the pack before.
+    #[test]
+    fn a_padded_pack_after_a_full_one_has_an_empty_spare_column() {
+        let mut data = [1.0; 5 * 23];
+        let mut block = ColumnMajor::new(&mut data, 5).unwrap();
+        let (sums, ran) = (Mutex::new(Vec::new()), Condvar::new());
+        let at_once = ParallelPacks::new(Packing::padded(), count(2), |_, _| StackReq::EMPTY);
+        in_pool(2, || {
+            let mut buffer = MemBuffer::new(at_once.scratch_for(&mut block));
+            at_once.run(&mut block, MemStack::new(&mut buffer), |pack, _, _| {
+                let mut sums = lock(&sums);
+                sums.push(pack.into_flat().iter().sum::<f64>());
+                ran.notify_all();
+                let (first, limit) = (sums.len() == 1, Duration::from_secs(10));
+                let met = ran.wait_timeout_while(sums, limit, |sums| first && sums.len() < 3);
+                assert!(
+                    !met.unwrap().1.timed_out(),
+                    "the other task ran both others"
+                );
+            });
+        });
+        let mut sums = sums.into_inner().unwrap();
+        sums.sort_by(f64::total_cmp);
+        assert_eq!(sums, [35.0, 40.0, 40.0]);
     }
 
     /// Each pack waits for the other, up to a deadline: both are in the kernel at once.

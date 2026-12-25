@@ -97,29 +97,26 @@ impl Regions {
 
     /// `work` on each region carved from `stack`, each on a task of its own.
     pub fn run(&self, stack: &mut MemStack, work: impl Fn(&mut MemStack) + Sync) {
-        split(stack, *self, &work);
+        split(stack, self.region, self.count, &work);
     }
 
-    /// As [`run`](Self::run), on `input`'s items, each with its place: a task takes the next whenever
-    /// it is done with one, so none idles while items are left.
+    /// As [`run`](Self::run), `work` told the items of `input` to do, each with its place: a task takes
+    /// the next whenever it is done with one, so none idles while items are left.
     pub(crate) fn run_items<P: Split>(
         &self,
         stack: &mut MemStack,
         input: P,
-        work: impl Fn(usize, P::Item, &mut MemStack) + Sync,
+        work: impl Fn(&mut dyn Iterator<Item = (usize, P::Item)>, &mut MemStack) + Sync,
     ) {
         let claim = in_order(input);
-        self.run(stack, |stack| {
-            while let Some((i, item)) = claim() {
-                work(i, item, stack);
-            }
-        });
+        self.run(stack, |stack| work(&mut std::iter::from_fn(&claim), stack));
     }
 }
 
 fn split(
     stack: &mut MemStack,
-    Regions { region, count }: Regions,
+    region: StackReq,
+    count: usize,
     work: &(impl Fn(&mut MemStack) + Sync),
 ) {
     if count == 1 {
@@ -128,9 +125,8 @@ fn split(
     let left = count / 2;
     let carved = region.array(left);
     let (mine, rest) = stack.make_aligned_uninit::<u8>(carved.size_bytes(), carved.align_bytes());
-    let regions = |count| Regions { region, count };
-    let mut mine = || split(MemStack::new(mine), regions(left), work);
-    let mut rest = || split(rest, regions(count - left), work);
+    let mut mine = || split(MemStack::new(mine), region, left, work);
+    let mut rest = || split(rest, region, count - left, work);
     if pool::left_behind() {
         mine();
         rest();
@@ -182,15 +178,18 @@ mod tests {
         let regions = Regions::fitting(stack, region, 2);
         let (done, all) = (Mutex::new(0), Condvar::new());
         in_pool(2, || {
-            regions.run_items(stack, 0..5, |i, _, _| {
-                let mut done = lock(&done);
-                if i > 0 {
-                    *done += 1;
-                    return all.notify_all();
+            regions.run_items(stack, 0..5, |items, _| {
+                for (i, _) in items {
+                    let mut done = lock(&done);
+                    if i > 0 {
+                        *done += 1;
+                        all.notify_all();
+                        continue;
+                    }
+                    let limit = Duration::from_secs(10);
+                    let waited = all.wait_timeout_while(done, limit, |done| *done < 4);
+                    assert!(!waited.unwrap().1.timed_out(), "items wait for the first");
                 }
-                let limit = Duration::from_secs(10);
-                let waited = all.wait_timeout_while(done, limit, |done| *done < 4);
-                assert!(!waited.unwrap().1.timed_out(), "items wait for the first");
             });
         });
     }

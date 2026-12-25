@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use rayon::iter::ParallelIterator;
 
 use super::{pool, Threads};
+use crate::observe::lock;
 
 /// An ordered input cut at an index into a prefix and a suffix, as rayon's producers are.
 ///
@@ -288,7 +289,7 @@ impl<E> Earliest<E> {
 pub(super) fn in_order<P: Split>(input: P) -> impl Fn() -> Option<(usize, P::Item)> + Sync {
     let next = Mutex::new((0, Some(input)));
     move || {
-        let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = lock(&next);
         let (start, rest) = (next.0, next.1.take()?);
         let (item, tail) = split_first(rest)?;
         *next = (start + 1, tail);
