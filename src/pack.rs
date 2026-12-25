@@ -828,29 +828,57 @@ fn in_turn<T: Copy + Default, M: MatrixMut<T> + ?Sized, E>(
 ) -> Result<(), E> {
     let carved = carved(via, widths(plan.clone()));
     let (mut data, stack) = carve::<T>(stack, rows.saturating_mul(carved));
-    let data = data.as_deref_mut().unwrap_or_default();
+    let mut buffer = Buffer::new(data.as_deref_mut().unwrap_or_default());
     let mut first = 0;
     for (width, filled) in plan {
         let columns = first..first + filled;
         first = columns.end;
+        buffer.run(&mut block, rows, columns, width, stack, &mut kernel)?;
+    }
+    Ok(())
+}
+
+/// Cells that packs are copied to one after another, a staging column after each where it needs one.
+struct Buffer<'a, T> {
+    cells: &'a mut [T],
+    /// Whether no pack was copied to them yet, so they are all as [`carve`] made them.
+    fresh: bool,
+}
+
+impl<'a, T: Copy + Default> Buffer<'a, T> {
+    fn new(cells: &'a mut [T]) -> Self {
+        Self { cells, fresh: true }
+    }
+
+    /// Runs `kernel` on `columns` of `block` as a pack of `width`: copied in and, unless the kernel
+    /// fails, back. A column alone runs in its slice when it has one.
+    fn run<M: MatrixMut<T> + ?Sized, E>(
+        &mut self,
+        block: &mut Held<'_, T, M>,
+        rows: usize,
+        columns: Range<usize>,
+        width: usize,
+        stack: &mut MemStack,
+        kernel: &mut impl FnMut(PackMut<'_, T>, &mut MemStack) -> Result<(), E>,
+    ) -> Result<(), E> {
         if width == 1 {
             if let Some(alone) = block.column(columns.start) {
-                kernel(PackMut::new(alone, 1), stack)?;
-                continue;
+                return kernel(PackMut::new(alone, 1), stack);
             }
         }
-        let (data, staging) = data.split_at_mut(rows * width);
+        let fresh = std::mem::replace(&mut self.fresh, false);
+        let (data, staging) = self.cells.split_at_mut(rows * width);
         let mut pack = PackMut::new(data, width);
-        // The first pack's spare columns come in as `carve` made them.
-        if filled < width && columns.start > 0 {
+        let filled = columns.len();
+        if filled < width && !fresh {
             let rows = pack.data.chunks_exact_mut(width);
             rows.for_each(|row| row[filled..].fill(T::default()));
         }
         block.copy(Way::In, columns.clone(), &mut pack, staging);
-        handed(&mut kernel, pack.rb_mut(), stack)?;
+        handed(kernel, pack.rb_mut(), stack)?;
         block.copy(Way::Out, columns, &mut pack, staging);
+        Ok(())
     }
-    Ok(())
 }
 
 /// A copied block's columns.

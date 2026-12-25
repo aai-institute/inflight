@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use rayon::iter::ParallelIterator;
 
 use super::{pool, Threads};
+use crate::observe::lock;
 
 /// An ordered input cut at an index into a prefix and a suffix, as rayon's producers are.
 ///
@@ -283,6 +284,19 @@ impl<E> Earliest<E> {
     }
 }
 
+/// `input`'s items to claim from several tasks: each call gives the next, with its place, until
+/// none is left.
+pub(super) fn in_order<P: Split>(input: P) -> impl Fn() -> Option<(usize, P::Item)> + Sync {
+    let next = Mutex::new((0, Some(input)));
+    move || {
+        let mut next = lock(&next);
+        let (start, rest) = (next.0, next.1.take()?);
+        let (item, tail) = split_first(rest)?;
+        *next = (start + 1, tail);
+        Some((start, item))
+    }
+}
+
 /// The first item of `rest` and the items after it, if any; `None` for an empty input. An input
 /// is cut strictly inside, so the last item goes whole.
 fn split_first<P: Split>(rest: P) -> Option<(P::Item, Option<P>)> {
@@ -345,14 +359,7 @@ fn claimed<P: Split, E: Send>(
     earliest: &Earliest<E>,
     f: &(impl Fn(usize, P::Item) -> Result<(), E> + Sync),
 ) {
-    let next = Mutex::new((0, Some(input)));
-    let claim = || {
-        let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
-        let (start, rest) = (next.0, next.1.take()?);
-        let (item, tail) = split_first(rest)?;
-        *next = (start + 1, tail);
-        Some((start, item))
-    };
+    let claim = in_order(input);
     workers(tasks, &|| {
         while let Some((i, item)) = claim().filter(|&(i, _)| earliest.before(i)) {
             if let Err(e) = f(i, item) {
