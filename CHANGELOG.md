@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `pack::ParallelPacks::with_first_packs(packs)`: only a block's first packs run at once, and the rest one after another on the whole budget, so a last round of too few packs still keeps every thread busy (aai-institute/approx-chol#677).
+- `pack::ParallelPacks::with_first_packs(n)` runs only a block's first `n` packs at once, then the rest one after another on all threads (#146).
 
 ## [0.9.1] - 2026-12-23
 
