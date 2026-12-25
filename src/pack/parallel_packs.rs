@@ -11,7 +11,7 @@ use super::{
     bound, by_packs, in_turn, laid_out, route, routed, scratch_bound, scratch_for, Columns, Held,
     Layout, MatrixMut, PackMut, Packing, Via,
 };
-use crate::parallel::{Pieces, Regions, Threads};
+use crate::parallel::{Pieces, Regions, Split as _, Threads};
 
 /// Several of a block's packs at once, on a budget of threads: [`by_packs`] split over tasks.
 ///
@@ -37,6 +37,8 @@ pub struct ParallelPacks<S> {
     packing: Packing,
     threads: Threads,
     max_packs: usize,
+    /// The packs, of a block's first, that may run at once.
+    first: usize,
     scratch: S,
 }
 
@@ -49,6 +51,7 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
             packing,
             threads,
             max_packs: usize::MAX,
+            first: usize::MAX,
             scratch,
         }
     }
@@ -60,6 +63,17 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         assert!(packs > 0, "one pack runs at a time or more");
         Self {
             max_packs: packs,
+            ..self
+        }
+    }
+
+    /// Only a block's first `packs` at once, then the rest one after another, each on the whole
+    /// budget: for a last round of too few packs to keep every thread busy. Fewer than 2 run them
+    /// all one after another.
+    #[must_use]
+    pub fn with_first_packs(self, packs: usize) -> Self {
+        Self {
+            first: packs,
             ..self
         }
     }
@@ -120,15 +134,18 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         if let Some((via, region, count, each)) = self.regions(&laid_out) {
             let regions = Regions::fitting(stack, region, count);
             if regions.count() > 1 {
-                return halved(laid_out, via, self.packing, regions, stack, told(each));
+                let plan = self.packing.packs(laid_out.1);
+                let kernels = (told(each), told(self.threads));
+                return halved(laid_out, via, (plan, self.first), regions, stack, kernels);
             }
         }
         let Ok(()) = by_packs(block, self.packing, stack, told(self.threads));
     }
 
-    /// How many of `packs` run at once, and the budget each gets; `None` for fewer than two.
+    /// How many of a block's `packs` run at once, and the budget each gets; `None` for fewer than
+    /// two.
     fn share(&self, packs: usize) -> Option<(usize, Threads)> {
-        let most = self.max_packs.min(packs);
+        let most = self.max_packs.min(self.first).min(packs);
         if most < 2 {
             return None; // The pool is asked only where two packs could share it.
         }
@@ -154,42 +171,60 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
     }
 }
 
-/// Runs `kernel` on the packs, two or more, of a block of these rows, columns and layout, on
-/// `regions` of `stack`, a task to each.
+/// Runs `at_once` on the first packs of the plan, two or more, of a block of these rows, columns
+/// and layout, on `regions` of `stack`, a task to each; then `after` on the rest in turn.
 fn halved<T: Copy + Default + Send>(
     (rows, columns, layout): (usize, usize, Layout<'_, T>),
     via: Via,
-    packing: Packing,
+    (plan, first): (
+        impl DoubleEndedIterator<Item = (usize, usize)> + ExactSizeIterator + Clone + Sync,
+        usize,
+    ),
     regions: Regions,
     stack: &mut MemStack,
-    kernel: impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible> + Sync,
+    (at_once, after): (
+        impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible> + Sync,
+        impl Fn(PackMut<'_, T>, &mut MemStack) -> Result<(), Infallible>,
+    ),
 ) {
-    let plan = packing.packs(columns);
-    let ends = plan.clone().scan(0, |end, (_, filled)| {
+    let first = first.min(plan.len());
+    let ends = plan.clone().take(first).scan(0, |end, (_, filled)| {
         *end += filled;
         Some(*end)
     });
     let starts: Vec<usize> = std::iter::once(0).chain(ends).collect();
-    let all = 0..plan.len();
+    let (mid, all) = (starts[first], 0..first);
+    let rest = plan.clone().skip(first);
     // Each task carves in its own region, so it is the first to touch the memory.
     let run = |block: Held<'_, T, [T]>, packs: Range<usize>, stack: &mut MemStack| {
         let plan = plan.clone().skip(packs.start).take(packs.len());
-        let Ok(()) = in_turn(block, via, rows, plan, stack, &kernel);
+        let Ok(()) = in_turn(block, via, rows, plan, stack, &at_once);
     };
     match layout {
         Layout::Strided(block) => {
+            let (block, left) = block.split_at(mid);
             let packs = (Pieces::new(block, &starts), all);
             regions.run_parts(stack, packs, |(block, packs), stack| {
                 run(Held::Strided(block.into_inner()), packs, stack);
             });
+            if mid < columns {
+                let left = Held::<T, [T]>::Strided(left);
+                let Ok(()) = in_turn(left, via, rows, rest, stack, &after);
+            }
         }
         Layout::Slices(block) => {
             let mut slices = block.all();
-            let packs = (Pieces::new(&mut slices[..], &starts), all);
+            let (slices, left) = slices.split_at_mut(mid);
+            let packs = (Pieces::new(slices, &starts), all);
             regions.run_parts(stack, packs, |(slices, packs), stack| {
                 let mut slices = Columns::new(slices.into_inner()).expect("slices of one length");
                 run(Held::Slices(&mut slices), packs, stack);
             });
+            if mid < columns {
+                let mut left = Columns::new(left).expect("slices of one length");
+                let left = Held::<T, [T]>::Slices(&mut left);
+                let Ok(()) = in_turn(left, via, rows, rest, stack, &after);
+            }
         }
         Layout::Opaque => unreachable!("an opaque block has no regions"),
     }
@@ -299,6 +334,54 @@ mod tests {
         }
     }
 
+    /// The first packs on a share of the budget each, then the rest on all of it, to the same
+    /// result, on what the block asks for.
+    #[rstest]
+    fn only_the_first_packs_share_the_budget(
+        #[values(5, ONE_PASS + 3)] rows: usize,
+        #[values(9, 17, 33, 39, 40)] columns: usize,
+        #[values(0, 1, 2, 3, 4, 9)] first: usize,
+        #[values(false, true)] separate: bool,
+    ) {
+        for packing in PACKINGS {
+            let plan: Vec<_> = packing.packs(columns).collect();
+            let shared = if first < 2 { 0 } else { first.min(plan.len()) };
+            let packs = ParallelPacks::new(packing, count(4), need).with_first_packs(first);
+            let mut want = slices(rows, columns);
+            let mut alone = Columns::new(&mut want).unwrap();
+            let mut buffer = MemBuffer::new(packs.scratch_bound::<f64>(rows, columns));
+            let in_turn = |pack: PackMut<'_, f64>, stack: &mut MemStack| {
+                kernel(pack, count(4), stack);
+                Ok::<(), ()>(())
+            };
+            by_packs(&mut alone, packing, MemStack::new(&mut buffer), in_turn).unwrap();
+            let mut got = slices(rows, columns);
+            let ran = Mutex::new(Vec::new());
+            let run = |block: &mut dyn MatrixMut<f64>| {
+                let mut buffer = MemBuffer::new(packs.scratch_for(block));
+                packs.run(block, MemStack::new(&mut buffer), |pack, threads, stack| {
+                    lock(&ran).push((pack.width(), threads));
+                    kernel(pack, threads, stack);
+                });
+            };
+            in_pool(4, || match separate {
+                true => run(&mut Columns::new(&mut got).unwrap()),
+                false => {
+                    let mut data = got.concat();
+                    run(&mut ColumnMajor::new(&mut data, rows).unwrap());
+                    got = data.chunks_exact(rows).map(<[f64]>::to_vec).collect();
+                }
+            });
+            assert_eq!(got, want, "{packing:?}");
+            let ran = ran.into_inner().unwrap();
+            let told = |p| count(if p < shared { 4 / shared.min(4) } else { 4 });
+            let (at_once, after) = ran.split_at(shared);
+            assert!(at_once.iter().all(|&(_, threads)| threads == told(0)));
+            let rest = (shared..plan.len()).map(|p| (plan[p].0, told(p)));
+            assert_eq!(after, rest.collect::<Vec<_>>(), "{packing:?}");
+        }
+    }
+
     /// Each pack waits for the other, up to a deadline: both are in the kernel at once.
     #[test]
     fn two_packs_run_at_once() {
@@ -341,13 +424,16 @@ mod tests {
     fn the_bound_covers_every_narrower_block(
         #[case] kernel: fn(usize, Threads) -> StackReq,
         #[values(2, 4, 8)] most: usize,
+        #[values(2, 3, usize::MAX)] first: usize,
     ) {
         in_pool(8, || {
             for packing in PACKINGS
                 .into_iter()
                 .flat_map(|p| [p, p.up_to(1), p.up_to(3)])
             {
-                let at_once = ParallelPacks::new(packing, count(8), kernel).with_max_packs(most);
+                let at_once = ParallelPacks::new(packing, count(8), kernel)
+                    .with_max_packs(most)
+                    .with_first_packs(first);
                 for widest in [1, 8, 9, 17, 32, 40] {
                     let mut buffer = MemBuffer::new(at_once.scratch_bound::<f64>(5, widest));
                     let stack = MemStack::new(&mut buffer);
