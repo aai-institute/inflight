@@ -2,7 +2,7 @@
 //! place in `pack` that holds a pointer.
 #![allow(
     unsafe_code,
-    reason = "one mutable borrow cut between columns, its entries checked apart when it is made"
+    reason = "one mutable borrow cut between columns, its entries apart by how it is made or by a check"
 )]
 
 use std::marker::PhantomData;
@@ -43,8 +43,9 @@ pub struct Strided<'a, T> {
 // when `T` does.
 unsafe impl<T: Send> Send for Strided<'_, T> {}
 
-/// Whether no two entries share a place: `k` steps of one stride come to as many whole steps of the
-/// other only where a side of the block is too short for either.
+/// Whether no two entries share a place. `column / common` steps between rows are the fewest that
+/// come to whole steps between columns, `row / common` of them, so two entries meet only in a block
+/// with room for both.
 #[cfg(any(test, feature = "faer", feature = "ndarray", feature = "nalgebra"))]
 fn apart([rows, columns]: [usize; 2], strides: [isize; 2]) -> bool {
     let [row, column] = strides.map(isize::unsigned_abs);
@@ -52,8 +53,10 @@ fn apart([rows, columns]: [usize; 2], strides: [isize; 2]) -> bool {
     while rest > 0 {
         (common, rest) = (rest, common % rest);
     }
-    rows.saturating_mul(columns) <= 1
-        || (common > 0 && (rows <= column / common || columns <= row / common))
+    match common {
+        0 => rows.saturating_mul(columns) <= 1,
+        _ => rows <= column / common || columns <= row / common,
+    }
 }
 
 impl<'a, T> Layout<'a, T> {
@@ -69,7 +72,8 @@ impl<'a, T> Layout<'a, T> {
     }
 
     /// Entry `i` of column `c` at `i * strides[0] + c * strides[1]` from `data`; opaque unless the
-    /// strides keep the entries apart.
+    /// strides keep the entries apart: faer 0.24's `from_row_major_slice_with_stride_mut` makes views
+    /// that do not.
     ///
     /// # Safety
     /// Every entry is valid for reads and writes for `'a`, through no other pointer.
@@ -237,46 +241,28 @@ impl<'a, T> From<PackMut<'a, T>> for Strided<'a, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    #[cfg(feature = "rayon")]
     use rstest::rstest;
 
     use super::*;
 
-    #[rstest]
-    #[case::one_row([1, 12], [0, 1], true)]
-    #[case::one_column([12, 1], [1, 0], true)]
-    #[case::no_rows([0, 9], [0, 0], true)]
-    #[case::columns_between_rows([5, 2], [4, 10], true)]
-    #[case::past_the_address_space([usize::MAX, 2], [1, isize::MAX], false)]
-    fn entries_that_share_a_place_are_refused(
-        #[case] shape: [usize; 2],
-        #[case] strides: [isize; 2],
-        #[case] entries_apart: bool,
-    ) {
-        assert_eq!(apart(shape, strides), entries_apart);
-    }
-
     #[test]
-    fn every_small_block_is_told_by_its_places() {
-        let sides = 0..=5usize;
-        let steps = -7..=7isize;
-        for (rows, columns) in sides
-            .clone()
-            .flat_map(|r| sides.clone().map(move |c| (r, c)))
-        {
-            for (row, column) in steps
-                .clone()
-                .flat_map(|r| steps.clone().map(move |c| (r, c)))
-            {
-                let places: std::collections::HashSet<_> = (0..rows as isize)
-                    .flat_map(|i| (0..columns as isize).map(move |c| i * row + c * column))
-                    .collect();
+    fn a_block_is_apart_where_each_entry_has_a_place_of_its_own() {
+        for (rows, columns) in (0..36).map(|side| (side / 6, side % 6)) {
+            for (row, column) in (0..225).map(|step| (step / 15 - 7, step % 15 - 7)) {
+                let entries = (0..rows).flat_map(|i| (0..columns).map(move |c| (i, c)));
+                let places: HashSet<_> = entries.map(|(i, c)| i * row + c * column).collect();
                 assert_eq!(
-                    apart([rows, columns], [row, column]),
-                    places.len() == rows * columns,
+                    apart([rows as usize, columns as usize], [row, column]),
+                    places.len() as isize == rows * columns,
                     "{rows} by {columns} at {row} and {column}"
                 );
             }
         }
+        let past_the_address_space = apart([usize::MAX, 2], [1, isize::MAX]);
+        assert!(!past_the_address_space);
     }
 
     #[test]

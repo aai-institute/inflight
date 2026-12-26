@@ -110,9 +110,9 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
 
     /// Runs `kernel` on every column of `block` as [`by_packs`] does, several packs at once, each
     /// told its share of the budget. They run one after another, each told all of it, if there are
-    /// fewer than two, if `block` is of a type of your own, whose columns cannot be split, or if
-    /// `stack` has no room for two. Those past [`with_first_packs`](Self::with_first_packs) always do,
-    /// after the others.
+    /// fewer than two, if `block`'s columns cannot be split, as those of a type of your own or of a
+    /// view that reaches one entry twice, or if `stack` has no room for two. Those past
+    /// [`with_first_packs`](Self::with_first_packs) always do, after the others.
     ///
     /// The columns get `by_packs`'s bits from a `kernel` whose result depends on neither its budget,
     /// nor the scratch left to it, nor the order of the packs.
@@ -372,10 +372,10 @@ mod tests {
     #[cfg(feature = "nalgebra")]
     #[test]
     fn packs_at_once_of_interleaved_columns_give_what_they_give_in_turn() {
-        let mut data = [0.0; 149];
+        let mut data = Vec::new();
         let mut block = super::super::tests::interleaved(&mut data);
-        for (packing, most) in PACKINGS.into_iter().flat_map(|p| [(p, 3), (p.up_to(1), 4)]) {
-            check(&mut block, packing, [most, usize::MAX], None, None);
+        for packing in PACKINGS.into_iter().flat_map(|p| [p, p.up_to(1)]) {
+            check(&mut block, packing, [4, usize::MAX], None, None);
         }
     }
 

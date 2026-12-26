@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A faer, ndarray or nalgebra matrix whose rows lie between one another's entries, such as strides of 2 and 3 for three rows and three columns, is copied straight from its entries and may run several packs at once. It was copied column by column.
+- An nalgebra view whose rows and columns both lie between one another's entries, such as `from_slice_with_strides_mut` makes at strides of 2 and 3 for three rows and three columns, is copied straight from its entries and may run several packs at once. It was copied column by column.
 
 ## [0.9.3] - 2026-12-25
 

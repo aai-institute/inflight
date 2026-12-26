@@ -269,7 +269,8 @@ impl<'a, T, const K: usize> From<&'a mut [[T; K]]> for PackMut<'a, T> {
 /// It keeps its shape while borrowed; `read_column` copies one column into `into`, `write_column`
 /// copies `from` into one column and touches nothing else, and neither allocates. Each panics unless
 /// `column < columns()` and the slice has `rows()` entries. [`by_packs`] reaches the entries of the
-/// blocks listed [above](self) where they are, and those of a type of your own through these two.
+/// blocks listed [above](self) where they are, and those of a type of your own, or of a view that
+/// reaches one entry twice, through these two.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a block of columns of `{T}`",
     label = "not a `MatrixMut<{T}>`",
