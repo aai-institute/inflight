@@ -300,43 +300,77 @@ impl MatrixMut<f64> for Opaque<'_> {
     }
 }
 
-/// Rows, columns, either with gaps or backwards.
+/// Rows, columns, either with gaps, backwards or between one another. Each library fills its matrix
+/// and reads it back itself, so a layout that misplaces an entry shows.
 #[cfg(any(feature = "faer", feature = "ndarray", feature = "nalgebra"))]
 #[test]
 fn library_blocks_give_each_column_what_it_gets_alone() {
-    /// Copied from its entries, not column by column.
-    fn strided<M: MatrixMut<f64> + ?Sized>(block: &mut M) {
+    fn check<M>(block: &mut M, [rows, count]: [usize; 2])
+    where
+        M: MatrixMut<f64> + std::ops::IndexMut<(usize, usize), Output = f64> + ?Sized,
+    {
+        assert_eq!(
+            [MatrixMut::rows(block), MatrixMut::columns(block)],
+            [rows, count]
+        );
+        // Copied from its entries, not column by column.
         assert!(matches!(block.layout_mut(), Layout::Strided(_)));
-        check(block);
+        let filled = columns(rows, count);
+        let want = expected(&filled);
+        for packing in PACKINGS.into_iter().flat_map(|p| [p, p.up_to(1)]) {
+            for (c, column) in filled.iter().enumerate() {
+                (column.iter().enumerate()).for_each(|(i, &v)| block[(i, c)] = v);
+            }
+            run(block, packing);
+            for (c, column) in want.iter().enumerate() {
+                let got: Vec<_> = (0..rows).map(|i| block[(i, c)]).collect();
+                assert_eq!(&got, column, "column {c} of {rows} by {count}, {packing:?}");
+            }
+        }
     }
     #[cfg(feature = "faer")]
     {
-        let mut wide = ::faer::Mat::<f64>::zeros(17, 17);
-        strided(&mut wide);
-        strided(&mut wide.as_mut().reverse_rows_mut());
-        strided(&mut wide.as_mut().reverse_cols_mut());
-        strided(&mut wide.as_mut().transpose_mut().subrows_mut(2, 5));
+        use ::faer::reborrow::ReborrowMut;
+        let mut wide = ::faer::Mat::<f64>::zeros(17, 19);
+        check(&mut wide, [17, 19]);
+        check(&mut wide.as_mut().reverse_rows_mut(), [17, 19]);
+        check(&mut wide.as_mut().reverse_cols_mut(), [17, 19]);
+        let mut turned = wide.as_mut().transpose_mut();
+        check(&mut turned.rb_mut().subrows_mut(2, 5), [5, 17]);
     }
     #[cfg(feature = "ndarray")]
     {
         use ::ndarray::{s, Array2, ArrayViewMut2, ShapeBuilder};
         let mut wide = Array2::zeros((10, 40));
-        strided(&mut *wide.slice_mut(s![1..;2, 3..37;2]));
-        strided(&mut *wide.slice_mut(s![1..;-2, 4..38;-2]));
+        check(&mut *wide.slice_mut(s![1..;2, 3..37;2]), [5, 17]);
+        check(&mut *wide.slice_mut(s![1..;-2, 4..38;-2]), [5, 17]);
         let long = ONE_PASS + PASS + 3;
         let mut data = vec![0.0; long * 31];
         for strides in [[31, 2], [1, long + 1]] {
             let shape = [long, 15].strides(strides);
-            strided(&mut *ArrayViewMut2::from_shape(shape, &mut data).unwrap());
+            let mut view = ArrayViewMut2::from_shape(shape, &mut data).unwrap();
+            check(&mut *view, [long, 15]);
         }
     }
     #[cfg(feature = "nalgebra")]
     {
         let mut wide = ::nalgebra::DMatrix::<f64>::zeros(12, 40);
-        strided(&mut ::nalgebra::SMatrix::<f64, 5, 17>::zeros());
-        strided(&mut wide.view_mut((1, 2), (5, 17)));
-        strided(&mut wide.view_with_steps_mut((1, 2), (5, 17), (1, 1)));
+        check(&mut ::nalgebra::SMatrix::<f64, 5, 17>::zeros(), [5, 17]);
+        check(&mut wide.view_mut((1, 2), (5, 17)), [5, 17]);
+        check(
+            &mut wide.view_with_steps_mut((1, 2), (5, 17), (1, 1)),
+            [5, 17],
+        );
+        check(&mut interleaved(&mut [0.0; 149]), [5, 17]);
     }
+}
+
+/// Five rows of 17 columns, a column's entries between those of the others.
+#[cfg(feature = "nalgebra")]
+pub(super) fn interleaved(
+    data: &mut [f64; 149],
+) -> ::nalgebra::DMatrixViewMut<'_, f64, ::nalgebra::Dyn, ::nalgebra::Dyn> {
+    ::nalgebra::DMatrixViewMut::from_slice_with_strides_mut(data, 5, 17, 17, 5)
 }
 
 #[cfg(feature = "faer")]

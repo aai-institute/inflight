@@ -196,7 +196,6 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
             Some(*end)
         });
         let starts: Vec<usize> = std::iter::once(0).chain(ends).collect();
-        let mid = starts[starts.len() - 1];
         let nth = |pack| plan.clone().nth(pack).expect("a pack of the plan");
         // No later pack is wider than the first a task takes.
         let cells = |pack| rows.saturating_mul(carved(via, [nth(pack).0; 2]));
@@ -206,28 +205,21 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
         };
         let (mut slices, mut last_slices);
         let rest: Held<'_, T, [T]> = match layout {
-            Layout::Strided(block) => {
-                let (block, rest) = block.split_at(mid);
-                let packs = Pieces::new(block, &starts);
-                through_buffers(
-                    regions,
-                    stack,
-                    packs,
-                    cells,
-                    |pack, block, buffer, stack| {
-                        run(pack, Held::Strided(block), buffer, stack);
-                    },
-                );
-                Held::Strided(rest)
-            }
+            Layout::Strided(block) => Held::Strided(through_buffers(
+                regions,
+                stack,
+                block,
+                &starts,
+                cells,
+                |pack, block, buffer, stack| run(pack, Held::Strided(block), buffer, stack),
+            )),
             Layout::Slices(block) => {
                 slices = block.all();
-                let (block, rest) = slices.split_at_mut(mid);
-                let packs = Pieces::new(block, &starts);
-                through_buffers(
+                let rest = through_buffers(
                     regions,
                     stack,
-                    packs,
+                    &mut slices[..],
+                    &starts,
                     cells,
                     |pack, block, buffer, stack| {
                         let mut block = Columns::new(block).expect("slices of one length");
@@ -244,17 +236,20 @@ impl<S: Fn(usize, Threads) -> StackReq> ParallelPacks<S> {
     }
 }
 
-/// `run` on each of `packs`, a task to each of `regions`, which copies the packs it takes to one
-/// buffer, of `cells` for the first of them. It carves in its own region, so it is the first to touch
-/// the memory, and none where no pack is left.
+/// `run` on each pack of `block`, cut at `starts`, a task to each of `regions`, which copies the packs
+/// it takes to one buffer, of `cells` for the first of them; what is past the last start comes back.
+/// A task carves in its own region, so it is the first to touch the memory, and none where no pack is
+/// left.
 fn through_buffers<T: Copy + Default, P: Split>(
     regions: Regions,
     stack: &mut MemStack,
-    packs: P,
+    block: P,
+    starts: &[usize],
     cells: impl Fn(usize) -> usize + Sync,
-    run: impl Fn(usize, P::Item, &mut Buffer<'_, T>, &mut MemStack) + Sync,
-) {
-    regions.run_items(stack, packs, |packs, stack| {
+    run: impl Fn(usize, P, &mut Buffer<'_, T>, &mut MemStack) + Sync,
+) -> P {
+    let (block, rest) = block.split_at(starts[starts.len() - 1]);
+    regions.run_items(stack, Pieces::new(block, starts), |packs, stack| {
         let mut packs = packs.peekable();
         let Some(&(first, _)) = packs.peek() else {
             return;
@@ -263,6 +258,7 @@ fn through_buffers<T: Copy + Default, P: Split>(
         let mut buffer = Buffer::new(data.as_deref_mut().unwrap_or_default());
         packs.for_each(|(pack, block)| run(pack, block, &mut buffer, stack));
     });
+    rest
 }
 
 #[cfg(test)]
@@ -370,6 +366,16 @@ mod tests {
             let mut own = slices(rows, columns);
             let mut own = Columns::new(&mut own).unwrap();
             check(&mut own, packing, [most, first], None, None);
+        }
+    }
+
+    #[cfg(feature = "nalgebra")]
+    #[test]
+    fn packs_at_once_of_interleaved_columns_give_what_they_give_in_turn() {
+        let mut data = [0.0; 149];
+        let mut block = super::super::tests::interleaved(&mut data);
+        for (packing, most) in PACKINGS.into_iter().flat_map(|p| [(p, 3), (p.up_to(1), 4)]) {
+            check(&mut block, packing, [most, usize::MAX], None, None);
         }
     }
 

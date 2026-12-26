@@ -43,21 +43,29 @@ pub struct Strided<'a, T> {
 // when `T` does.
 unsafe impl<T: Send> Send for Strided<'_, T> {}
 
-/// Whether no two entries share a place: each row ends before the next begins, or each column does.
+/// Whether no two entries share a place: `k` steps of one stride come to as many whole steps of the
+/// other only where a side of the block is too short for either.
+#[cfg(any(test, feature = "faer", feature = "ndarray", feature = "nalgebra"))]
 fn apart([rows, columns]: [usize; 2], strides: [isize; 2]) -> bool {
     let [row, column] = strides.map(isize::unsigned_abs);
-    let ends = |count: usize, stride: usize, next: usize| {
-        (count == 1 || stride > 0) && (count as u128 - 1) * (stride as u128) < next as u128
-    };
-    rows.saturating_mul(columns) <= 1 || ends(rows, row, column) || ends(columns, column, row)
+    let (mut common, mut rest) = (row, column);
+    while rest > 0 {
+        (common, rest) = (rest, common % rest);
+    }
+    rows.saturating_mul(columns) <= 1
+        || (common > 0 && (rows <= column / common || columns <= row / common))
 }
 
 impl<'a, T> Layout<'a, T> {
     /// `rows` by `columns` entries, column-major.
     pub(super) fn of_columns(data: &'a mut [T], rows: usize, columns: usize) -> Self {
         assert_eq!(rows.checked_mul(columns), Some(data.len()), "every entry");
-        // SAFETY: the entries are `data`, borrowed for `'a`.
-        unsafe { Self::at_strides(data.as_mut_ptr(), [rows, columns], [1, rows as isize]) }
+        Self::Strided(Strided {
+            data: data.as_mut_ptr(),
+            shape: [rows, columns],
+            strides: [1, rows as isize],
+            _data: PhantomData,
+        })
     }
 
     /// Entry `i` of column `c` at `i * strides[0] + c * strides[1]` from `data`; opaque unless the
@@ -65,6 +73,7 @@ impl<'a, T> Layout<'a, T> {
     ///
     /// # Safety
     /// Every entry is valid for reads and writes for `'a`, through no other pointer.
+    #[cfg(any(test, feature = "faer", feature = "ndarray", feature = "nalgebra"))]
     unsafe fn at_strides(data: *mut T, shape: [usize; 2], strides: [isize; 2]) -> Self {
         match apart(shape, strides) {
             true => Self::Strided(Strided {
@@ -233,21 +242,10 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::rows([4, 3], [3, 1], true)]
-    #[case::columns([4, 3], [1, 4], true)]
-    #[case::rows_with_gaps([2, 3], [5, 2], true)]
-    #[case::columns_with_gaps([3, 2], [2, 6], true)]
-    #[case::rows_backwards([4, 3], [-3, 1], true)]
-    #[case::columns_backwards([4, 3], [1, -4], true)]
     #[case::one_row([1, 12], [0, 1], true)]
     #[case::one_column([12, 1], [1, 0], true)]
     #[case::no_rows([0, 9], [0, 0], true)]
-    #[case::one_stride_for_both([4, 3], [1, 1], false)]
-    #[case::rows_overlap([4, 3], [2, 1], false)]
-    #[case::columns_overlap([4, 3], [1, 3], false)]
-    #[case::rows_overlap_backwards([4, 3], [-2, 1], false)]
-    #[case::columns_in_one_place([2, 2], [1, 0], false)]
-    #[case::one_row_in_one_place([1, 2], [1, 0], false)]
+    #[case::columns_between_rows([5, 2], [4, 10], true)]
     #[case::past_the_address_space([usize::MAX, 2], [1, isize::MAX], false)]
     fn entries_that_share_a_place_are_refused(
         #[case] shape: [usize; 2],
@@ -257,12 +255,45 @@ mod tests {
         assert_eq!(apart(shape, strides), entries_apart);
     }
 
+    #[test]
+    fn every_small_block_is_told_by_its_places() {
+        let sides = 0..=5usize;
+        let steps = -7..=7isize;
+        for (rows, columns) in sides
+            .clone()
+            .flat_map(|r| sides.clone().map(move |c| (r, c)))
+        {
+            for (row, column) in steps
+                .clone()
+                .flat_map(|r| steps.clone().map(move |c| (r, c)))
+            {
+                let places: std::collections::HashSet<_> = (0..rows as isize)
+                    .flat_map(|i| (0..columns as isize).map(move |c| i * row + c * column))
+                    .collect();
+                assert_eq!(
+                    apart([rows, columns], [row, column]),
+                    places.len() == rows * columns,
+                    "{rows} by {columns} at {row} and {column}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_that_reaches_an_entry_twice_is_opaque() {
+        let mut data = [0.0; 6];
+        // SAFETY: the furthest entry, 3 rows and 2 columns on, is inside the 6.
+        let block = unsafe { Layout::at_strides(data.as_mut_ptr(), [4, 3], [1, 1]) };
+        assert!(matches!(block, Layout::Opaque));
+    }
+
     #[cfg(feature = "rayon")]
     #[rstest]
     #[case::rows(0, [3, 1])]
     #[case::columns(0, [1, 4])]
     #[case::rows_with_gaps(0, [4, 1])]
     #[case::columns_with_gaps(0, [2, 9])]
+    #[case::rows_between_columns(0, [3, 4])]
     #[case::columns_backwards(2, [3, -1])]
     fn a_split_leaves_each_side_its_own_columns(#[case] start: usize, #[case] strides: [isize; 2]) {
         use crate::parallel::Split;

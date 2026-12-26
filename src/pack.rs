@@ -642,12 +642,6 @@ fn laid_out<T: Copy, M: MatrixMut<T> + ?Sized>(block: &mut M) -> (usize, usize, 
     (block.rows(), block.columns(), block.layout_mut())
 }
 
-/// How a block that is one pack of `width` columns is copied: `None`, in place, up to `packing`'s
-/// widest pack.
-fn route_pack(width: usize, packing: Packing) -> Option<Via> {
-    (width > packing.max_width).then_some(Via::Entries)
-}
-
 /// How a block is copied into packs, or `None` for one that is a pack and runs in place.
 fn route<T>(layout: &Layout<'_, T>, packing: Packing) -> Option<Via> {
     match layout {
@@ -704,14 +698,15 @@ pub fn scratch_for<T: Copy, M: MatrixMut<T> + ?Sized>(
 /// What [`by_packs`] takes from its stack for a block that is one pack of `rows` and `width`
 /// columns, as [`scratch_for`] would say of it, without the block: `kernel(width)` when it runs in
 /// place, which is when `width` is at most [`Packing::max_width`], else what copying it into
-/// packs takes. It is built on the rule that routes the block itself.
+/// packs takes.
 pub fn pack_scratch<T>(
     rows: usize,
     width: usize,
     packing: Packing,
     kernel: impl Fn(usize) -> StackReq,
 ) -> StackReq {
-    routed::<T>(rows, width, route_pack(width, packing), packing, kernel)
+    let via = (width > packing.max_width).then_some(Via::Entries);
+    routed::<T>(rows, width, via, packing, kernel)
 }
 
 /// What [`by_packs`] takes from its stack for any block of `rows` and at most `columns` split as

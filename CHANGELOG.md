@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A faer, ndarray or nalgebra matrix whose rows lie between one another's entries, such as strides of 2 and 3 for three rows and three columns, is copied straight from its entries and may run several packs at once. It was copied column by column.
+
 ## [0.9.3] - 2026-12-25
 
 ### Changed
