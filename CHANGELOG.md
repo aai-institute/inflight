@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Schedule::map_init` no longer asks `Send` of its `init`.
+- Other crates can no longer call the undocumented check `I::fits` through a `ListedIndex` bound, as they could not `I::from_usize` since #68; convert to a concrete index type with `TryFrom`.
+
 ## [0.9.3] - 2026-12-25
 
 ### Changed

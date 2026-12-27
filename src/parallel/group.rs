@@ -105,7 +105,7 @@ impl Threads {
         columns: [&[T]; N],
     ) -> (Vec<usize>, Permutation<I>, Vec<Vec<T>>) {
         let n = keys.len();
-        let fits = I::fits(n.saturating_sub(1));
+        let fits = I::fits(n.saturating_sub(1), Token);
         assert!(fits, "every index fits the order's index type");
         let mut offsets = vec![0; n_keys + 1];
         offsets[n_keys] = n;
