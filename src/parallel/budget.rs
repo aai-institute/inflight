@@ -207,10 +207,9 @@ mod tests {
     fn an_init_need_not_be_send() {
         let one = std::sync::Mutex::new(1);
         let guard = one.lock().unwrap();
-        let init = move || *guard;
         let out = count(2)
             .schedule(1)
-            .map_init(init, 0..4, |s, _, x, _| *s + x);
+            .map_init(move || *guard, 0..4, |s, _, x, _| *s + x);
         assert_eq!(out, [1, 2, 3, 4]);
     }
 

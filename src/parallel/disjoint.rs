@@ -243,14 +243,12 @@ pub trait ListedIndex: sealed::Sealed + Copy + Send + Sync {
 }
 
 mod sealed {
-    /// Only `parallel` can name it, so no other crate calls these methods through the bound; the
-    /// grouping checks that every index fits before it converts one.
+    /// Only `parallel` can name it, so no other crate converts in safe code; the grouping checks
+    /// that every index fits first.
     pub struct Token;
 
     pub trait Sealed {
-        /// Whether `i` fits the index.
-        fn fits(i: usize, _: Token) -> bool;
-        /// `i` as the index, which [`fits`](Self::fits).
+        /// `i` as the index, truncated where it does not fit.
         fn from_usize(i: usize, _: Token) -> Self;
     }
 }
@@ -260,9 +258,6 @@ pub(super) use sealed::Token;
 macro_rules! index {
     ($($t:ty),*) => {$(
         impl sealed::Sealed for $t {
-            fn fits(i: usize, _: sealed::Token) -> bool {
-                <$t>::try_from(i).is_ok()
-            }
             #[inline(always)]
             fn from_usize(i: usize, _: sealed::Token) -> Self {
                 i as $t
