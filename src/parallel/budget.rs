@@ -137,7 +137,7 @@ impl Schedule {
     /// As [`map`](Self::map), each task reusing one `init()` across its items.
     pub fn map_init<S, X: Send, R: Send, P>(
         &self,
-        init: impl Fn() -> S + Sync + Send,
+        init: impl Fn() -> S + Sync,
         items: P,
         f: impl Fn(&mut S, usize, X, Threads) -> R + Sync,
     ) -> Vec<R>
@@ -200,6 +200,17 @@ mod tests {
 
     fn count(n: usize) -> Threads {
         Threads::Count(NonZeroUsize::new(n).unwrap())
+    }
+
+    /// Every task calls the one `init` by reference, so it may own what cannot leave its thread.
+    #[test]
+    fn an_init_need_not_be_send() {
+        let one = std::sync::Mutex::new(1);
+        let guard = one.lock().unwrap();
+        let out = count(2)
+            .schedule(1)
+            .map_init(move || *guard, 0..4, |s, _, x, _| *s + x);
+        assert_eq!(out, [1, 2, 3, 4]);
     }
 
     #[test]

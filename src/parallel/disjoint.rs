@@ -248,9 +248,7 @@ mod sealed {
     pub struct Token;
 
     pub trait Sealed {
-        /// Whether `i` fits the index.
-        fn fits(i: usize) -> bool;
-        /// `i` as the index, which [`fits`](Self::fits).
+        /// `i` as the index, truncated where it does not fit.
         fn from_usize(i: usize, _: Token) -> Self;
     }
 }
@@ -260,9 +258,6 @@ pub(super) use sealed::Token;
 macro_rules! index {
     ($($t:ty),*) => {$(
         impl sealed::Sealed for $t {
-            fn fits(i: usize) -> bool {
-                <$t>::try_from(i).is_ok()
-            }
             #[inline(always)]
             fn from_usize(i: usize, _: sealed::Token) -> Self {
                 i as $t
