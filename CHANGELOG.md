@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Python: `interruptible`, `interruptible_with` and `logged` run their work on the calling thread where the OS refuses them one, as at a container's thread limit; they panicked. A `timeout` still interrupts it; a signal and the log wait for its end (#155).
+
 ## [0.9.4] - 2026-12-29
 
 ### Added

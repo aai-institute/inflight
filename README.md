@@ -87,13 +87,13 @@ solve done in 881.4 ms
 
 ## Python (`pyo3` feature)
 
-`interruptible` runs the work beside the main thread with the GIL released. The main thread checks for signals every 50 ms. If Python's signal handler raises, the work's `Flag` interrupts it at its next safe point, and the handler's exception is raised.
+`interruptible` runs the work beside the main thread with the GIL released. The main thread checks for signals every 50 ms. If Python's signal handler raises, the work's `Flag` interrupts it at its next safe point, and the handler's exception is raised. Where the OS refuses a thread, the work runs on the main thread, and a signal waits for its end.
 
 ```rust
 let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &())).map_err(to_py))?;
 ```
 
-`interruptible_with` also runs a hook on the main thread at every wake and once after the work ends. If the hook raises, the work is interrupted and that exception is raised.
+`interruptible_with` also runs a hook on the main thread at every wake and once after the work ends. If the hook raises, the work is interrupted and that exception is raised. Where the OS refuses a thread, the hook runs only once the work ends, and so does the log of `logged` below.
 
 `Limits::new(timeout)?` is a token that interrupts any computation after `timeout` seconds, which converts to a `TimeoutError`; a bad `timeout` is a `ValueError`.
 

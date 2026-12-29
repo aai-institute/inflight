@@ -23,6 +23,8 @@ const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
 /// Runs `work` beside the main thread with the GIL released; an exception from a signal handler interrupts it.
 ///
+/// Where the OS refuses a thread for `work`, it runs on the main thread, still with the GIL released, and a signal waits for its end: `work` that only a signal ends never does.
+///
 /// A signal handler must not fork and return in the child: the thread that runs `work` does not exist there, so the call never ends.
 ///
 /// # Errors
@@ -37,7 +39,7 @@ pub fn interruptible<T: Send>(
     interruptible_with(py, |_| Ok(()), work)
 }
 
-/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too. Once a signal handler or `on_wake` raises or panics, `on_wake` runs no more.
+/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too. Once a signal handler or `on_wake` raises or panics, `on_wake` runs no more. Where the OS refuses a thread for `work`, the only wake is the one after it ends, so `work` that waits for a wake never ends.
 ///
 /// Neither `on_wake` nor a signal handler may fork and return in the child: the thread that runs `work` does not exist there, so the call never ends.
 ///
@@ -52,12 +54,19 @@ pub fn interruptible_with<T: Send>(
     work: impl FnOnce(&Flag) -> PyResult<T> + Send,
 ) -> PyResult<T> {
     let (flag, done) = (Flag::new(), Done::default());
+    // In a slot, as a refused thread drops the closure it was to run.
+    let work = Mutex::new(Some(work));
+    let run = || {
+        // Dropped as `work` returns or unwinds, so a panic still wakes the main thread to resume it.
+        let _finish = Finish(&done);
+        let work = lock(&work).take().expect("runs once");
+        work(&flag)
+    };
     thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            // Dropped as `work` returns or unwinds, so a panic still wakes the main thread to resume it.
-            let _finish = Finish(&done);
-            work(&flag)
-        });
+        let worker = thread::Builder::new()
+            .spawn_scoped(scope, run)
+            // Refused: `work` ends here, before the one wake below.
+            .map_err(|_| py.detach(|| catch_unwind(AssertUnwindSafe(run))));
         // What the wakes raised, or the panic of one, held until `work` ends.
         let mut woke = Ok(Ok(()));
         loop {
@@ -81,7 +90,7 @@ pub fn interruptible_with<T: Send>(
             py.detach(|| done.wait(SIGNAL_POLL));
         }
         // Without the GIL, which the thread may still want as it ends.
-        let result = py.detach(|| worker.join());
+        let result = worker.map_or_else(|ran| ran, |worker| py.detach(|| worker.join()));
         let woke = woke.unwrap_or_else(|panic| resume_unwind(panic));
         woke.and(result.unwrap_or_else(|panic| resume_unwind(panic)))
     })
@@ -553,7 +562,8 @@ fn interactive(py: Python<'_>) -> PyResult<bool> {
 /// finest level the logger is enabled for. At `INFO` or finer each open scope has a row, drawn by
 /// tqdm on a terminal or in a notebook; on a terminal the log's lines stay above the rows. The
 /// application's handlers are untouched. The rows start at the console's first line, where a tqdm bar of the
-/// application's own is drawn over.
+/// application's own is drawn over. Where the OS refuses a thread for `work`, a `timeout` still
+/// interrupts it; a signal waits for its end, and so does its log.
 ///
 /// # Errors
 /// The signal handler's exception, a handler's or tqdm's, a `ValueError` for a bad `timeout`,
