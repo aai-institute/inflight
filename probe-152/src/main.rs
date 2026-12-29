@@ -51,6 +51,10 @@ impl Error for Outer {
         Some(error)
     }
 }
+#[cfg(not(feature = "own-impl"))]
+impl inflight::Sourced for Inner {}
+#[cfg(not(feature = "own-impl"))]
+impl inflight::Sourced for Outer {}
 #[cfg(feature = "own-impl")]
 impl Interrupting for Inner {
     fn interruption(&self) -> Option<Interruption> {

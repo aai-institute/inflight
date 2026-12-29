@@ -114,21 +114,30 @@ impl std::fmt::Display for Interruption {
     }
 }
 
-/// Found by [`Interrupting`] wherever an error holds it as a [`source`](std::error::Error::source).
+/// The source by which [`Sourced`] errors are known to be interruptions.
 impl std::error::Error for Interruption {}
 
 /// An error that is either a call's interruption or the algorithm's own.
 ///
-/// Every standard error with a `From<Interruption>` is one: its interruption is the first
-/// [`Interruption`] among the error itself and its [`source`](std::error::Error::source)s. An error
-/// that holds one without giving it as its source loses it; debug builds panic on such a type as
-/// the first scope it ends closes, interrupted or not.
+/// A standard error that gives its interruption as its [`source`](std::error::Error::source) needs
+/// only `impl Sourced for MyError {}` (see [`Sourced`]); any other writes the method. The two
+/// conversions must agree, `E::from(reason).interruption() == Some(reason)`: debug builds panic on
+/// a type that loses its interruption as the first scope it ends closes, interrupted or not.
 pub trait Interrupting: From<Interruption> {
     /// The interruption this error carries, however wrapped; `None` for the algorithm's own error.
     fn interruption(&self) -> Option<Interruption>;
 }
 
-impl<E: std::error::Error + From<Interruption> + 'static> Interrupting for E {
+/// A standard error whose interruption is found by itself: the first [`Interruption`] among the
+/// error and its [`source`](std::error::Error::source)s, however deep.
+///
+/// With thiserror, `Interrupted(#[from] Interruption)` is such a source; under
+/// `#[error(transparent)]` it is not, as the error then gives the interruption's own source: none.
+pub trait Sourced: std::error::Error + From<Interruption> + 'static {}
+
+impl Sourced for Interruption {}
+
+impl<E: Sourced> Interrupting for E {
     fn interruption(&self) -> Option<Interruption> {
         let first: &(dyn std::error::Error + 'static) = self;
         std::iter::successors(Some(first), |error| error.source())

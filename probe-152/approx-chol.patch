@@ -1,14 +1,14 @@
 diff --git a/crates/approx-chol/src/error.rs b/crates/approx-chol/src/error.rs
-index 002c021..079da08 100644
+index 002c021..c5b66cb 100644
 --- a/crates/approx-chol/src/error.rs
 +++ b/crates/approx-chol/src/error.rs
 @@ -1,4 +1,4 @@
 -use inflight::{Interrupting, Interruption};
-+use inflight::Interruption;
++use inflight::{Interruption, Sourced};
  
  /// Why a build stopped short: a valid input that did not reduce, a block too large or a sum computed from it outside the representable range, each `vertex` in `A`'s numbering; or its control's interruption.
  #[non_exhaustive]
-@@ -41,19 +41,17 @@ impl core::fmt::Display for BuildError {
+@@ -41,19 +41,19 @@ impl core::fmt::Display for BuildError {
      }
  }
  
@@ -21,6 +21,8 @@ index 002c021..079da08 100644
 +        }
 +    }
 +}
++
++impl Sourced for BuildError {}
  
  impl From<Interruption> for BuildError {
      fn from(reason: Interruption) -> Self {

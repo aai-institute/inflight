@@ -690,7 +690,7 @@ impl<'s, S: Reports> Scope<'s, S> {
         debug_assert_eq!(
             E::from(Interruption::Requested).interruption(),
             Some(Interruption::Requested),
-            "{} loses its interruption: give it as the error's source()",
+            "{} loses its interruption: interruption() must find what From<Interruption> wrapped, for a Sourced error among its source()s",
             std::any::type_name::<E>()
         );
         let interrupted = result.as_ref().err().and_then(Interrupting::interruption);

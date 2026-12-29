@@ -1,0 +1,8 @@
+[package]
+name = "pyerr-cand"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+inflight = { path = "../../..", features = ["pyo3"] }
+pyo3 = { version = "0.30", default-features = false }
+[workspace]

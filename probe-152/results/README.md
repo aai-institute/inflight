@@ -1,47 +1,61 @@
 # #152: errors that can be interrupted, without hand-written code
 
-Branch from main ed505d3 (0.9.3). Downstream: approx-chol main f2fb30bb, within's branch for within#761 at 729886a3, each with `approx-chol.patch` or `within.patch` applied and inflight taken from this branch.
+Branch from main ed505d3 (0.9.3). Downstream: approx-chol main f2fb30bb and within's branch for within#761 at 729886a3, on this branch's inflight, each unmodified and with `approx-chol.patch` or `within.patch` applied.
+
+Two versions were built. **Opt-in** (this branch): `impl Sourced for MyError {}` turns the walk over the sources on for one error. **Automatic** (6889ae3): the walk for every standard error with a `From<Interruption>`.
 
 ## Which mistakes are caught, and when
 
-| mistake | main | this branch |
+"Debug run": panics in a debug build as the first scope closes, in any call.
+
+| mistake | main | automatic | opt-in |
+|---|---|---|---|
+| `From<Interruption>` written, nothing else | does not compile | **debug run** | does not compile |
+| body returns `PyErr` | does not compile | **debug run** | does not compile |
+| `#[error(transparent)]` right on an `Interruption` | does not compile | debug run | debug run, once opted in |
+| interruption is not the error's `source()` | – | debug run | debug run, once opted in |
+| own impl reads the interruption wrong | debug build, only in a call that is interrupted | debug run | debug run |
+| non-standard error without its own impl | does not compile | the same | the same |
+
+In a release build a wrong conversion reads failed, not interrupted, in every version.
+
+| what must keep working | automatic | opt-in |
 |---|---|---|
-| no conversion written at all | does not compile | the same |
-| standard error, `From<Interruption>` written, nothing else | does not compile (E0277) | **compiles**; panics in a debug build as the first scope closes |
-| `#[error(transparent)]` right on an `Interruption` | does not compile (no standard error) | **compiles**; panics as above |
-| body returns `PyErr` | does not compile | **compiles**; panics as above |
-| error reads the interruption wrong | compiles; panics in a debug build, only in a call that is interrupted | panics in any call |
-| non-standard error without its own impl | does not compile | the same |
-| any of these in a release build | the call reads failed, not interrupted | the same |
+| a standard error with its own impl | **does not compile** | compiles |
+| a standard error that borrows, with its own impl | **does not compile** | compiles |
 
-`compile/` holds the crates behind the compile rows, `tests/sources.rs` and `tests/python.rs` the rest.
+`compile/` holds the crates behind the compile rows (on this branch, `-base` against 0.9.3), `tests/sources.rs` the rest.
 
-The real errors broken on purpose, tests that fail (debug, 2 test threads):
+The real errors broken on purpose, tests that fail (debug; measured on the automatic version, whose walk and check are the same):
 
-| broken | main: `interruption()` returns `None` | this branch: `source()` left out |
+| broken | main: `interruption()` returns `None` | `source()` left out |
 |---|---|---|
 | approx-chol `BuildError` | 13 of 2604 | 2382 of 2604 |
 | schwarz-precond `SolveError` (within's workspace) | 4 of 649 | 336 of 649 |
 
-## Lines
+## Lines, opt-in
 
 | crate | removed | added | net |
 |---|---|---|---|
-| within, schwarz-precond (thiserror) | 43 | 3 | −40 |
-| approx-chol (errors by hand) | 11 | 9 | −2 |
+| within, schwarz-precond (thiserror) | 40 | 6 | −34 |
+| approx-chol (errors by hand) | 11 | 11 | 0 |
 
-## Tests
+## Tests, opt-in
 
-inflight: all pass, one with its expected panic message changed. within: 649 of 649 Rust tests, 31 of 31 Python tests of `test_control.py`, `test_error_handling.py` and `test_fork.py`. approx-chol: 2603 of 2604; `scratch_grows_with_the_budget` failed on a rayon pool of 2 threads, as it does on main, and passes on 4.
+| | unmodified | ported |
+|---|---|---|
+| approx-chol, Rust | 2604 of 2604 | 2604 of 2604 |
+| within, Rust | 649 of 649 | 648 of 649 |
+| within, Python (control, errors, fork) | – | 31 of 31 |
 
-## Cost of a scope
+The one failure is unexplained. within's `a_stop_ends_a_setup_or_a_solve_with_its_reason` met an error that is no interruption, once, on the ported version. It did not come back: 60 runs alone and 44 of its file per version, alternating, 0 failures. Both versions read `None` for exactly the same error values, so the port is an unlikely cause, but the error itself was not seen.
 
-`probe-152`, release, nothing listening, an error wrapped once, 50M scopes, medians of 7 interleaved runs [range], load 10–12 on 12 cores:
+## Cost of a scope, opt-in
+
+`probe-152`, release, nothing listening, an error wrapped once, 50M scopes, medians of 7 interleaved runs [range], load 14–18 on 12 cores:
 
 | scope ends | main, ns | branch, ns | main, instructions | branch, instructions |
 |---|---|---|---|---|
-| completed | 21.7 [21.6–21.9] | 22.4 [22.1–22.6] | 216 | 223 |
-| failed | 21.7 [21.3–21.9] | 22.7 [22.5–22.8] | 218 | 353 |
-| interrupted | 21.7 [21.5–21.8] | 33.4 [33.2–33.6] | 219 | 404 |
-
-Peak memory is the same, about 1.2 MB.
+| completed | 21.7 [21.4–23.9] | 22.7 [22.6–24.1] | 216 | 223 |
+| failed | 21.8 [21.4–22.6] | 23.1 [22.7–23.8] | 218 | 353 |
+| interrupted | 22.2 [21.7–23.6] | 33.5 [33.3–35.7] | 219 | 405 |

@@ -8,3 +8,4 @@ pub fn needs<T: inflight::Interrupting>() {}
 pub fn go() {
     needs::<E>()
 }
+impl inflight::Sourced for E {}

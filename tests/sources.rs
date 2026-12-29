@@ -4,9 +4,15 @@
 use std::error::Error;
 use std::fmt;
 
-use inflight::{try_run, Control, Deadline, Ended, Flag, Halt, Interrupting, Interruption, Scope};
+use inflight::{
+    try_run, Control, Deadline, Ended, Flag, Halt, Interrupting, Interruption, Scope, Sourced,
+};
 mod common;
 use common::{Named, Recorder, CALL};
+
+macro_rules! sourced {
+    ($($error:ty),*) => {$(impl Sourced for $error {})*};
+}
 
 macro_rules! displays {
     ($($error:ty),*) => {$(
@@ -61,6 +67,7 @@ enum NoSource {
 }
 
 displays!(Direct, Transparent, Message, TransparentLeaf, NoSource);
+sourced!(Direct, Transparent, Message, TransparentLeaf, NoSource);
 from!(
     Direct::Interrupted(Interruption),
     Transparent::Inner(Direct),
@@ -177,8 +184,12 @@ enum Outer {
     InnerGaveUp(Direct),
 }
 
-displays!(Outer);
-from!(Outer::Interrupted(Interruption));
+displays!(Outer, OwnImpl);
+sourced!(Outer);
+from!(
+    Outer::Interrupted(Interruption),
+    OwnImpl::Interrupted(Interruption)
+);
 
 impl Error for Outer {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
@@ -189,8 +200,33 @@ impl Error for Outer {
     }
 }
 
-#[test]
-fn an_inner_calls_own_deadline_given_as_a_source_reads_as_an_interruption() {
+// The same, a standard error with its sources, that says itself which of its values is one.
+#[derive(Debug, PartialEq)]
+enum OwnImpl {
+    Interrupted(Interruption),
+    InnerGaveUp(Direct),
+}
+
+impl Error for OwnImpl {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Interrupted(reason) => Some(reason),
+            Self::InnerGaveUp(error) => Some(error),
+        }
+    }
+}
+
+impl Interrupting for OwnImpl {
+    fn interruption(&self) -> Option<Interruption> {
+        match self {
+            Self::Interrupted(reason) => Some(*reason),
+            Self::InnerGaveUp(_) => None,
+        }
+    }
+}
+
+/// How an outer call ends whose inner one ran out of a deadline of its own, reported by `gave_up`.
+fn ends_after_an_inner_deadline<E: Interrupting>(gave_up: fn(Direct) -> E) -> Option<Ended> {
     let (recorder, outbox) = Recorder::<Named>::new();
     let result = try_run(Control::listening(&recorder), CALL, |_| {
         let own = Deadline::after(std::time::Duration::ZERO);
@@ -198,13 +234,21 @@ fn an_inner_calls_own_deadline_given_as_a_source_reads_as_an_interruption() {
             call.check()?;
             Ok::<(), Direct>(())
         });
-        inner.map_err(Outer::InnerGaveUp)
+        inner.map_err(gave_up)
     });
-    assert!(matches!(result, Err(Outer::InnerGaveUp(_))));
-    // Nothing interrupted the outer call, and no impl of its own can say so.
+    assert!(result.is_err());
+    outbox.record().ended()
+}
+
+#[test]
+fn an_inner_calls_own_deadline_is_a_failure_only_where_the_error_says_so() {
     assert_eq!(
-        outbox.record().ended(),
+        ends_after_an_inner_deadline(Outer::InnerGaveUp),
         Some(Ended::Interrupted(Interruption::Deadline))
+    );
+    assert_eq!(
+        ends_after_an_inner_deadline(OwnImpl::InnerGaveUp),
+        Some(Ended::Failed)
     );
 }
 

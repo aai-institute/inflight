@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use inflight::{run, try_run, Control, Interruption, Level, Nests, Outcome, Reports};
+use inflight::{run, try_run, Control, Interruption, Level, Nests, Outcome, Reports, Sourced};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SolveScope {
@@ -74,6 +74,8 @@ impl std::error::Error for SolveError {
         }
     }
 }
+
+impl Sourced for SolveError {}
 
 impl fmt::Display for SolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
