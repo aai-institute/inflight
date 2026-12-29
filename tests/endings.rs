@@ -5,8 +5,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread;
 
 use inflight::{
-    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interrupting, Interruption, Outcome,
-    Scope, Sourced,
+    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interrupting, InterruptingError,
+    Interruption, Outcome, Scope,
 };
 mod common;
 use common::{Failure, Named, Recorder, CALL};
@@ -101,7 +101,7 @@ enum Wrapped {
     Inner(#[from] Failure),
 }
 
-impl Sourced for Wrapped {}
+impl InterruptingError for Wrapped {}
 
 fn inner_part(scope: &Scope<'_, Named>) -> Result<(), Failure> {
     scope.check()?;

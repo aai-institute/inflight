@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Sourced`: `impl Sourced for MyError {}` makes a standard error `Interrupting`; its interruption is found among its `source()`s, so it needs no `interruption()` of its own. `Interruption` is a standard error, so thiserror's `#[from]` takes it (#152).
+- `InterruptingError`: `impl InterruptingError for MyError {}` makes a standard error `Interrupting`; its interruption is found among its `source()`s, so it needs no `interruption()` of its own. `Interruption` is a standard error, so thiserror's `#[from]` takes it (#152).
 
 ### Changed
 

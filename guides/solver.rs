@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use inflight::{run, try_run, Control, Interruption, Level, Nests, Outcome, Reports, Sourced};
+use inflight::{
+    run, try_run, Control, InterruptingError, Interruption, Level, Nests, Outcome, Reports,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SolveScope {
@@ -62,7 +64,7 @@ pub enum SolveError {
     Interrupted(#[from] Interruption),
 }
 
-impl Sourced for SolveError {}
+impl InterruptingError for SolveError {}
 
 // A third-party inner algorithm, and how it reads in the solver's vocabulary.
 

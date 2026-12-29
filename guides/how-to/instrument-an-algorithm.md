@@ -87,10 +87,10 @@ impl inflight::Reports for Counting {
 
 ## 2. Let your error carry an interruption
 
-`check()?` turns an interruption into your error through `From<Interruption>`. [`Interrupting`](crate::Interrupting) tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other. For a standard error that gives the interruption as its `source()`, or wraps one that does, [`Sourced`](crate::Sourced) finds it:
+`check()?` turns an interruption into your error through `From<Interruption>`. [`Interrupting`](crate::Interrupting) tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other. For a standard error that gives the interruption as its `source()`, or wraps one that does, [`InterruptingError`](crate::InterruptingError) finds it:
 
 ```rust
-use inflight::{Interruption, Sourced};
+use inflight::{InterruptingError, Interruption};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SolveError {
@@ -100,7 +100,7 @@ pub enum SolveError {
     Interrupted(#[from] Interruption),
 }
 
-impl Sourced for SolveError {}
+impl InterruptingError for SolveError {}
 # use inflight::Interrupting;
 # let reason = Interruption::Requested;
 # assert_eq!(SolveError::from(reason).interruption(), Some(reason));

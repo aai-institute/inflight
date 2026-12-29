@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use inflight::{
-    Closed, Ended, Interrupt, Interruption, Level, Listen, Nests, Opened, Progress, Reports,
-    Sourced,
+    Closed, Ended, Interrupt, InterruptingError, Interruption, Level, Listen, Nests, Opened,
+    Progress, Reports,
 };
 
 /// A scope named by its string, reporting numbered events: the vocabulary most tests need.
@@ -36,7 +36,7 @@ pub enum Failure {
     Interrupted(#[from] Interruption),
 }
 
-impl Sourced for Failure {}
+impl InterruptingError for Failure {}
 
 /// What a [`Recorder`] sends; parent `0` is above the calls' roots.
 #[derive(Clone, Debug, PartialEq)]
