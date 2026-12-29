@@ -686,13 +686,13 @@ impl<'s, S: Reports> Scope<'s, S> {
 
     // Ends as `result` says, closing on drop: interrupted with the reason its error carries.
     fn close<R, E: Interrupting>(self, result: &Result<R, E>) {
-        if let Some(&reason) = self.call.latch.get() {
-            debug_assert_eq!(
-                E::from(reason).interruption(),
-                Some(reason),
-                "Interrupting::interruption must find the interruption From<Interruption> wrapped"
-            );
-        }
+        // Of the type, not of this call: an error that loses interruptions shows in any run.
+        debug_assert_eq!(
+            E::from(Interruption::Requested).interruption(),
+            Some(Interruption::Requested),
+            "{} loses its interruption: give it as the error's source()",
+            std::any::type_name::<E>()
+        );
         let interrupted = result.as_ref().err().and_then(Interrupting::interruption);
         let _ = self.ended.set(match (result, interrupted) {
             (Ok(_), _) => Ended::Completed,

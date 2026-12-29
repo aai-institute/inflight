@@ -354,7 +354,7 @@ impl Interrupting for Lossy {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "Interrupting"))]
+#[cfg_attr(debug_assertions, should_panic(expected = "loses its interruption"))]
 fn an_error_that_loses_the_interruption_is_caught_in_debug_builds() {
     let flag = Flag::default();
     flag.raise(Interruption::Requested);

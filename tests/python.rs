@@ -427,3 +427,13 @@ fn trace_gets_its_name_unless_the_application_named_the_level() {
         Ok(())
     });
 }
+
+// Prototype of #152: what the source walk makes of a Python exception.
+#[test]
+fn a_python_exception_loses_its_interruption() {
+    use inflight::Interrupting;
+    pyo3::Python::initialize();
+    for reason in [Interruption::Signal, Interruption::Deadline] {
+        assert_eq!(pyo3::PyErr::from(reason).interruption(), None);
+    }
+}

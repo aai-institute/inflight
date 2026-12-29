@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use inflight::{run, try_run, Control, Interrupting, Interruption, Level, Nests, Outcome, Reports};
+use inflight::{run, try_run, Control, Interruption, Level, Nests, Outcome, Reports};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SolveScope {
@@ -66,11 +66,20 @@ impl From<Interruption> for SolveError {
     }
 }
 
-impl Interrupting for SolveError {
-    fn interruption(&self) -> Option<Interruption> {
+impl std::error::Error for SolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Interrupted(reason) => Some(*reason),
+            Self::Interrupted(reason) => Some(reason),
             Self::Singular { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for SolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Singular { block } => write!(f, "block {block} is singular"),
+            Self::Interrupted(_) => f.write_str("the solve was interrupted"),
         }
     }
 }

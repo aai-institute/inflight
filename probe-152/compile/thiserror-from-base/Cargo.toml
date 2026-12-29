@@ -1,0 +1,8 @@
+[package]
+name = "thiserror-from-base"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+inflight = "=0.9.3"
+thiserror = "2"
+[workspace]

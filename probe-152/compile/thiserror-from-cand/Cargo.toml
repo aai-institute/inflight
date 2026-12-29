@@ -1,0 +1,8 @@
+[package]
+name = "thiserror-from-cand"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+inflight = { path = "../../.." }
+thiserror = "2"
+[workspace]

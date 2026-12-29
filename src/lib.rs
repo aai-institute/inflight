@@ -114,15 +114,25 @@ impl std::fmt::Display for Interruption {
     }
 }
 
+/// Found by [`Interrupting`] wherever an error holds it as a [`source`](std::error::Error::source).
+impl std::error::Error for Interruption {}
+
 /// An error that is either a call's interruption or the algorithm's own.
+///
+/// Every standard error with a `From<Interruption>` is one: its interruption is the first
+/// [`Interruption`] among the error itself and its [`source`](std::error::Error::source)s. An error
+/// that holds one without giving it as its source loses it; debug builds panic on such a type as
+/// the first scope it ends closes, interrupted or not.
 pub trait Interrupting: From<Interruption> {
     /// The interruption this error carries, however wrapped; `None` for the algorithm's own error.
     fn interruption(&self) -> Option<Interruption>;
 }
 
-impl Interrupting for Interruption {
+impl<E: std::error::Error + From<Interruption> + 'static> Interrupting for E {
     fn interruption(&self) -> Option<Interruption> {
-        Some(*self)
+        let first: &(dyn std::error::Error + 'static) = self;
+        std::iter::successors(Some(first), |error| error.source())
+            .find_map(|error| error.downcast_ref().copied())
     }
 }
 

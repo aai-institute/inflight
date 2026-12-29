@@ -1,0 +1,79 @@
+diff --git a/crates/schwarz-precond/src/error.rs b/crates/schwarz-precond/src/error.rs
+index d255a19..e503607 100644
+--- a/crates/schwarz-precond/src/error.rs
++++ b/crates/schwarz-precond/src/error.rs
+@@ -107,20 +107,5 @@ pub enum SolveError {
+     },
+     /// Stopped by the call's [`Control`](inflight::Control), or by a product of its own accord.
+     #[error("interrupted by {0}")]
+-    Interrupted(inflight::Interruption),
+-}
+-
+-impl From<inflight::Interruption> for SolveError {
+-    fn from(reason: inflight::Interruption) -> Self {
+-        Self::Interrupted(reason)
+-    }
+-}
+-
+-impl inflight::Interrupting for SolveError {
+-    fn interruption(&self) -> Option<inflight::Interruption> {
+-        match self {
+-            Self::Interrupted(reason) => Some(*reason),
+-            _ => None,
+-        }
+-    }
++    Interrupted(#[from] inflight::Interruption),
+ }
+diff --git a/crates/within/src/error.rs b/crates/within/src/error.rs
+index 1108423..0175fa7 100644
+--- a/crates/within/src/error.rs
++++ b/crates/within/src/error.rs
+@@ -1,6 +1,6 @@
+ //! Error types for the `within` crate.
+ 
+-use inflight::{Interrupting, Interruption};
++use inflight::Interruption;
+ use thiserror::Error;
+ 
+ use crate::design::ChannelPair;
+@@ -121,22 +121,7 @@ pub enum BuildError {
+     },
+     /// Stopped by the call's [`Control`](crate::Control).
+     #[error("interrupted by {0}")]
+-    Interrupted(Interruption),
+-}
+-
+-impl From<Interruption> for BuildError {
+-    fn from(reason: Interruption) -> Self {
+-        Self::Interrupted(reason)
+-    }
+-}
+-
+-impl Interrupting for BuildError {
+-    fn interruption(&self) -> Option<Interruption> {
+-        match self {
+-            Self::Interrupted(reason) => Some(*reason),
+-            _ => None,
+-        }
+-    }
++    Interrupted(#[from] Interruption),
+ }
+ 
+ impl From<Interruption> for WithinError {
+@@ -145,16 +130,6 @@ impl From<Interruption> for WithinError {
+     }
+ }
+ 
+-impl Interrupting for WithinError {
+-    fn interruption(&self) -> Option<Interruption> {
+-        match self {
+-            Self::Build(e) => e.interruption(),
+-            Self::Solve(e) => e.interruption(),
+-            _ => None,
+-        }
+-    }
+-}
+-
+ /// A non-fatal solver-build event.
+ #[derive(Debug, Clone, PartialEq)]
+ #[non_exhaustive]
