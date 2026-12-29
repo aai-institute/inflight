@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -19,8 +20,21 @@ mod forked;
 #[cfg(unix)]
 use forked::in_a_child;
 
+/// The argument on which this binary tests a call whose thread the OS refuses.
+const REFUSED: &str = "refused";
+
 fn main() {
     Python::initialize();
+    if std::env::args().any(|arg| arg == REFUSED) {
+        return Python::attach(runs_here_without_a_thread);
+    }
+    // In a process of its own: std reads the stack size once, and 1 PiB is more than any address space holds.
+    let refused = Command::new(std::env::current_exe().expect("this binary"))
+        .arg(REFUSED)
+        .env("RUST_MIN_STACK", (1_u64 << 50).to_string())
+        .status()
+        .expect("starts itself");
+    assert!(refused.success(), "without a thread: {refused}");
     Python::attach(|py| {
         // Embedded Python starts without handlers; a timer thread raises SIGINT once the work runs.
         // raise_signal, not os.kill: on Windows os.kill terminates the process instead of signalling it.
@@ -150,6 +164,60 @@ fn main() {
         #[cfg(unix)]
         waits_in_a_forked_child(py);
     });
+}
+
+/// Where the OS refuses the thread, `work` runs on this one without the GIL, and the one wake after it sees what it sent and the signal (#155).
+fn runs_here_without_a_thread(py: Python<'_>) {
+    let spawned = std::thread::Builder::new().spawn(|| ());
+    assert!(spawned.is_err(), "the OS refuses a thread");
+
+    let here = std::thread::current().id();
+    let (sent, received) = mpsc::channel();
+    let mut wakes = Vec::new();
+    let ran = inflight::interruptible_with(
+        py,
+        |_| {
+            wakes.push(received.try_iter().collect::<Vec<_>>());
+            Ok(())
+        },
+        |_| {
+            sent.send(7).expect("received");
+            Ok(std::thread::current().id())
+        },
+    );
+    assert_eq!(ran.expect("nothing raises"), here);
+    assert_eq!(wakes, [[7]]);
+
+    // The timer's thread needs the GIL to raise the signal while the work runs.
+    py.run(
+        c"import signal, threading\n\
+          signal.signal(signal.SIGINT, signal.default_int_handler)\n\
+          threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,)).start()",
+        None,
+        None,
+    )
+    .expect("installs the handler and the timer");
+    let signalled = inflight::interruptible(py, |_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    let err = signalled.expect_err("the handler's exception is raised");
+    assert!(err.is_instance_of::<PyKeyboardInterrupt>(py), "{err}");
+
+    let mut woken = false;
+    let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+        let wake = |_: Python<'_>| {
+            woken = true;
+            Ok(())
+        };
+        inflight::interruptible_with(py, wake, |_| -> PyResult<()> { panic!("work's own panic") })
+    }));
+    let panic = panicked.expect_err("the work's panic resumes");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"work's own panic"));
+    assert!(
+        woken,
+        "the wake after the work runs before its panic resumes"
+    );
 }
 
 /// A child forked after the calls above, which waited on this thread, can wait too (#117).

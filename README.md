@@ -87,7 +87,7 @@ solve done in 881.4 ms
 
 ## Python (`pyo3` feature)
 
-`interruptible` runs the work beside the main thread with the GIL released. The main thread checks for signals every 50 ms. If Python's signal handler raises, the work's `Flag` interrupts it at its next safe point, and the handler's exception is raised.
+`interruptible` runs the work beside the main thread with the GIL released. The main thread checks for signals every 50 ms. If Python's signal handler raises, the work's `Flag` interrupts it at its next safe point, and the handler's exception is raised. Where the OS refuses a thread, the work runs on the main thread, and a signal and the hook below wait for its end.
 
 ```rust
 let outcome = inflight::interruptible(py, |signal| solve(Control::new(signal, &())).map_err(to_py))?;
