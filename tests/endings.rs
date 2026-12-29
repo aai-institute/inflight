@@ -143,17 +143,9 @@ fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Inner {
-    #[error("bad")]
-    Bad,
-    #[error("interrupted")]
-    Interrupted(#[from] Interruption),
-}
-
-#[derive(Debug, thiserror::Error)]
 enum Outer {
     #[error(transparent)]
-    Inner(#[from] Inner),
+    Inner(#[from] Failure),
     #[error("a part failed")]
     Part(#[source] Box<Outer>),
 }
@@ -169,10 +161,10 @@ impl Sourced for Outer {}
 #[test]
 fn a_sourced_error_finds_its_interruption_however_wrapped() {
     let reason = Interruption::Rule("budget");
-    let part = |inner: Inner| Outer::Part(Box::new(inner.into()));
+    let part = |inner: Failure| Outer::Part(Box::new(inner.into()));
     assert_eq!(Outer::from(reason).interruption(), Some(reason));
     assert_eq!(part(reason.into()).interruption(), Some(reason));
-    assert_eq!(part(Inner::Bad).interruption(), None);
+    assert_eq!(part(Failure::Bad).interruption(), None);
 }
 
 // An error that records where the interruption hit.
@@ -370,13 +362,11 @@ fn a_swallowed_interruption_is_caught_in_debug_builds() {
 // Its `From<Interruption>` and `interruption()` disagree: the call's interruption would surface,
 // silently, as the algorithm's own error.
 #[derive(Debug)]
-enum Lossy {
-    Own,
-}
+struct Lossy;
 
 impl From<Interruption> for Lossy {
     fn from(_: Interruption) -> Self {
-        Lossy::Own
+        Self
     }
 }
 

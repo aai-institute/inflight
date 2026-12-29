@@ -129,7 +129,8 @@ pub trait Interrupting: From<Interruption> {
 /// [`source`](std::error::Error::source)s, which makes it [`Interrupting`].
 ///
 /// thiserror's `Interrupted(#[from] Interruption)` is such a source, but not under
-/// `#[error(transparent)]`, which gives the interruption's own source: none.
+/// `#[error(transparent)]`, which gives the interruption's own source: none. A wrapped error has to
+/// give its interruption as a source too: an `interruption()` it writes itself is not asked.
 pub trait Sourced: std::error::Error + From<Interruption> + 'static {}
 
 impl Sourced for Interruption {}

@@ -117,7 +117,7 @@ impl inflight::Interrupting for SolveError {
 # assert_eq!(SolveError::from(reason).interruption(), Some(reason));
 ```
 
-An error that wraps another one forwards `interruption()` to it. The two impls must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it as each scope closes.
+An error that wraps another one forwards `interruption()` to it. The two impls must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
 
 A standard error that gives the interruption as its `source()`, or wraps one that does, needs no method, only [`Sourced`](crate::Sourced). With thiserror:
 
