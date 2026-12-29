@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-29
+
 ### Fixed
 
 - Python: `interruptible`, `interruptible_with` and `logged` run their work on the calling thread where the OS refuses them one, as at a container's thread limit; they panicked. A `timeout` still interrupts it; a signal and the log wait for its end (#155).
@@ -274,7 +276,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/aai-institute/inflight/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/aai-institute/inflight/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/aai-institute/inflight/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/aai-institute/inflight/compare/v0.9.1...v0.9.2
