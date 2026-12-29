@@ -87,39 +87,7 @@ impl inflight::Reports for Counting {
 
 ## 2. Let your error carry an interruption
 
-`check()?` turns an interruption into your error through `From<Interruption>`. [`Interrupting`](crate::Interrupting) tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other:
-
-```rust
-use inflight::Interruption;
-
-#[derive(Debug)]
-pub enum SolveError {
-    Singular { block: usize },
-    Interrupted(Interruption),
-}
-
-impl From<Interruption> for SolveError {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-
-impl inflight::Interrupting for SolveError {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Singular { .. } => None,
-        }
-    }
-}
-# use inflight::Interrupting;
-# let reason = Interruption::Requested;
-# assert_eq!(SolveError::from(reason).interruption(), Some(reason));
-```
-
-An error that wraps another one forwards `interruption()` to it. The two impls must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
-
-A standard error that gives the interruption as its `source()`, or wraps one that does, needs no method, only [`Sourced`](crate::Sourced). With thiserror:
+`check()?` turns an interruption into your error through `From<Interruption>`. [`Interrupting`](crate::Interrupting) tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other. For a standard error that gives the interruption as its `source()`, or wraps one that does, [`Sourced`](crate::Sourced) finds it:
 
 ```rust
 use inflight::{Interruption, Sourced};
@@ -137,6 +105,8 @@ impl Sourced for SolveError {}
 # let reason = Interruption::Requested;
 # assert_eq!(SolveError::from(reason).interruption(), Some(reason));
 ```
+
+Any other error writes `From<Interruption>` and `interruption()` itself. The two must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
 
 ## 3. Take a `Control`
 

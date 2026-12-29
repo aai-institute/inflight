@@ -118,8 +118,7 @@ impl std::error::Error for Interruption {}
 
 /// An error that is either a call's interruption or the algorithm's own.
 ///
-/// A standard error can be [`Sourced`] instead of writing the method. `From` and the method must
-/// agree: debug builds panic as a scope closes if its error type loses an interruption.
+/// A standard error can be [`Sourced`] instead of writing the method.
 pub trait Interrupting: From<Interruption> {
     /// The interruption this error carries, however wrapped; `None` for the algorithm's own error.
     fn interruption(&self) -> Option<Interruption>;

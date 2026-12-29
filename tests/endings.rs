@@ -93,32 +93,15 @@ fn a_parallel_blocks_own_error_survives_a_sibling_interruption() {
 }
 
 // An outer algorithm's error wraps the inner part's, as any `?` does.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 enum Wrapped {
-    Interrupted(Interruption),
-    Inner(Failure),
+    #[error("interrupted")]
+    Interrupted(#[from] Interruption),
+    #[error("the part failed")]
+    Inner(#[from] Failure),
 }
 
-impl From<Interruption> for Wrapped {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-
-impl From<Failure> for Wrapped {
-    fn from(error: Failure) -> Self {
-        Self::Inner(error)
-    }
-}
-
-impl Interrupting for Wrapped {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Inner(error) => error.interruption(),
-        }
-    }
-}
+impl Sourced for Wrapped {}
 
 fn inner_part(scope: &Scope<'_, Named>) -> Result<(), Failure> {
     scope.check()?;
@@ -134,37 +117,12 @@ fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
         CALL,
         |call| -> Result<(), Wrapped> { call.within(Named("part"), |part| Ok(inner_part(part)?)) },
     );
+    let error = result.unwrap_err();
+    assert_eq!(error.interruption(), Some(Interruption::Requested));
     assert_eq!(
-        result,
-        Err(Wrapped::Inner(Failure::Interrupted(
-            Interruption::Requested
-        )))
+        error,
+        Wrapped::Inner(Failure::Interrupted(Interruption::Requested))
     );
-}
-
-#[derive(Debug, thiserror::Error)]
-enum Outer {
-    #[error(transparent)]
-    Inner(#[from] Failure),
-    #[error("a part failed")]
-    Part(#[source] Box<Outer>),
-}
-
-impl From<Interruption> for Outer {
-    fn from(reason: Interruption) -> Self {
-        Self::Inner(reason.into())
-    }
-}
-
-impl Sourced for Outer {}
-
-#[test]
-fn a_sourced_error_finds_its_interruption_however_wrapped() {
-    let reason = Interruption::Rule("budget");
-    let part = |inner: Failure| Outer::Part(Box::new(inner.into()));
-    assert_eq!(Outer::from(reason).interruption(), Some(reason));
-    assert_eq!(part(reason.into()).interruption(), Some(reason));
-    assert_eq!(part(Failure::Bad).interruption(), None);
 }
 
 // An error that records where the interruption hit.
@@ -382,4 +340,32 @@ fn an_error_that_loses_the_interruption_is_caught_in_a_call_that_completes() {
     let result: Result<(), Lossy> =
         try_run(Control::default(), CALL, |_: &Scope<'_, Named>| Ok(()));
     assert!(result.is_ok());
+}
+
+// Loses its deadline alone.
+#[derive(Debug)]
+struct TimesOut(Option<Interruption>);
+
+impl From<Interruption> for TimesOut {
+    fn from(reason: Interruption) -> Self {
+        Self((reason != Interruption::Deadline).then_some(reason))
+    }
+}
+
+impl Interrupting for TimesOut {
+    fn interruption(&self) -> Option<Interruption> {
+        self.0
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "Interrupting"))]
+fn an_error_that_loses_one_reason_is_caught_in_a_call_it_interrupts() {
+    let flag = Flag::new();
+    flag.raise(Interruption::Deadline);
+    let result = try_run(Control::new(&flag, &()), CALL, |call: &Scope<'_, Named>| {
+        call.check()?;
+        Ok::<_, TimesOut>(())
+    });
+    assert!(result.is_err());
 }

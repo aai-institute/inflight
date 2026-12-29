@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use inflight::{run, try_run, Control, Interrupting, Interruption, Level, Nests, Outcome, Reports};
+use inflight::{run, try_run, Control, Interruption, Level, Nests, Outcome, Reports, Sourced};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SolveScope {
@@ -54,26 +54,15 @@ impl fmt::Display for SolveEvent {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum SolveError {
+    #[error("block {block} is singular")]
     Singular { block: usize },
-    Interrupted(Interruption),
+    #[error("the solve was interrupted")]
+    Interrupted(#[from] Interruption),
 }
 
-impl From<Interruption> for SolveError {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-
-impl Interrupting for SolveError {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Singular { .. } => None,
-        }
-    }
-}
+impl Sourced for SolveError {}
 
 // A third-party inner algorithm, and how it reads in the solver's vocabulary.
 
