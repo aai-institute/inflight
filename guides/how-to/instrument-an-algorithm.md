@@ -117,7 +117,26 @@ impl inflight::Interrupting for SolveError {
 # assert_eq!(SolveError::from(reason).interruption(), Some(reason));
 ```
 
-An error that wraps another one forwards `interruption()` to it. The two impls must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
+An error that wraps another one forwards `interruption()` to it. The two impls must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it as each scope closes.
+
+A standard error that gives the interruption as its `source()`, or wraps one that does, needs no method, only [`Sourced`](crate::Sourced). With thiserror:
+
+```rust
+use inflight::{Interruption, Sourced};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SolveError {
+    #[error("block {block} is singular")]
+    Singular { block: usize },
+    #[error("the solve was interrupted")]
+    Interrupted(#[from] Interruption),
+}
+
+impl Sourced for SolveError {}
+# use inflight::Interrupting;
+# let reason = Interruption::Requested;
+# assert_eq!(SolveError::from(reason).interruption(), Some(reason));
+```
 
 ## 3. Take a `Control`
 

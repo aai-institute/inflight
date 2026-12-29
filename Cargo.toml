@@ -27,6 +27,7 @@ tracing = { version = "0.1.41", optional = true, default-features = false, featu
 
 [dev-dependencies]
 rstest = { version = "0.26.1", default-features = false }
+thiserror = "2"
 # Reads `log::Spans`' spans and events back in its tests.
 tracing-subscriber = { version = "0.3.19", default-features = false, features = ["registry", "std"] }
 

@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Sourced`: `impl Sourced for MyError {}` makes a standard error `Interrupting`; its interruption is found among its `source()`s, so it needs no `interruption()` of its own. `Interruption` is a standard error, so thiserror's `#[from]` takes it (#152).
+
 ### Changed
 
+- Debug builds check that an error type keeps its interruption as every scope closes, not only in a call that was interrupted (#152).
 - `Schedule::map_init` no longer asks `Send` of its `init`.
 - Other crates can no longer call the undocumented `I::fits` through a `ListedIndex` bound; use `TryFrom` on a concrete index type.
 

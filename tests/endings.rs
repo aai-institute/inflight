@@ -6,7 +6,7 @@ use std::thread;
 
 use inflight::{
     run, run_fallible, try_run, Control, Ended, Flag, Halt, Interrupting, Interruption, Outcome,
-    Scope,
+    Scope, Sourced,
 };
 mod common;
 use common::{Failure, Named, Recorder, CALL};
@@ -140,6 +140,39 @@ fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
             Interruption::Requested
         )))
     );
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Inner {
+    #[error("bad")]
+    Bad,
+    #[error("interrupted")]
+    Interrupted(#[from] Interruption),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Outer {
+    #[error(transparent)]
+    Inner(#[from] Inner),
+    #[error("a part failed")]
+    Part(#[source] Box<Outer>),
+}
+
+impl From<Interruption> for Outer {
+    fn from(reason: Interruption) -> Self {
+        Self::Inner(reason.into())
+    }
+}
+
+impl Sourced for Outer {}
+
+#[test]
+fn a_sourced_error_finds_its_interruption_however_wrapped() {
+    let reason = Interruption::Rule("budget");
+    let part = |inner: Inner| Outer::Part(Box::new(inner.into()));
+    assert_eq!(Outer::from(reason).interruption(), Some(reason));
+    assert_eq!(part(reason.into()).interruption(), Some(reason));
+    assert_eq!(part(Inner::Bad).interruption(), None);
 }
 
 // An error that records where the interruption hit.
@@ -355,14 +388,8 @@ impl Interrupting for Lossy {
 
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "Interrupting"))]
-fn an_error_that_loses_the_interruption_is_caught_in_debug_builds() {
-    let flag = Flag::default();
-    flag.raise(Interruption::Requested);
-    let result: Result<(), Lossy> = try_run(Control::new(&flag, &()), CALL, |call| {
-        call.within(Named("part"), |part| {
-            part.check()?;
-            Ok(())
-        })
-    });
-    assert!(matches!(result, Err(Lossy::Own)));
+fn an_error_that_loses_the_interruption_is_caught_in_a_call_that_completes() {
+    let result: Result<(), Lossy> =
+        try_run(Control::default(), CALL, |_: &Scope<'_, Named>| Ok(()));
+    assert!(result.is_ok());
 }
