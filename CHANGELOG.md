@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-29
+
 ### Added
 
 - `InterruptingError`: `impl InterruptingError for MyError {}` makes a standard error `Interrupting`; its interruption is found among its `source()`s, so it needs no `interruption()` of its own. `Interruption` is a standard error, so thiserror's `#[from]` takes it (#152).
@@ -268,7 +270,8 @@ First release.
 - A debug build panics when a body swallows a `check()` stop and returns `Ok`.
 - `pyo3` feature: `interruptible` and `interruptible_with` stop a computation on Ctrl-C while it runs with the GIL released; `Limits` turns a `timeout` into a stop; `ProgressCallback` hands progress to a Python `progress(done, total)`; `Stop` converts to `PyErr`.
 
-[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/aai-institute/inflight/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/aai-institute/inflight/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/aai-institute/inflight/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/aai-institute/inflight/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/aai-institute/inflight/compare/v0.9.0...v0.9.1
