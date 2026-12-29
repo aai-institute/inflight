@@ -23,7 +23,7 @@ const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
 /// Runs `work` beside the main thread with the GIL released; an exception from a signal handler interrupts it.
 ///
-/// Where the OS refuses a thread for `work`, it runs on the main thread, still with the GIL released, and a signal waits for its end.
+/// Where the OS refuses a thread for `work`, it runs on the main thread, still with the GIL released, and a signal waits for its end: `work` that only a signal ends never does.
 ///
 /// A signal handler must not fork and return in the child: the thread that runs `work` does not exist there, so the call never ends.
 ///
@@ -39,7 +39,7 @@ pub fn interruptible<T: Send>(
     interruptible_with(py, |_| Ok(()), work)
 }
 
-/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too. Once a signal handler or `on_wake` raises or panics, `on_wake` runs no more. Where the OS refuses a thread for `work`, the only wake is the one after it ends.
+/// As [`interruptible`], and runs `on_wake` on the main thread after each signal check and once after `work` ends; its error interrupts `work` too. Once a signal handler or `on_wake` raises or panics, `on_wake` runs no more. Where the OS refuses a thread for `work`, the only wake is the one after it ends, so `work` that waits for a wake never ends.
 ///
 /// Neither `on_wake` nor a signal handler may fork and return in the child: the thread that runs `work` does not exist there, so the call never ends.
 ///

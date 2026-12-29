@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyTimeoutError, PyValueError};
 use pyo3::panic::PanicException;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use inflight::{Interrupt, Interruption};
+use inflight::{Control, Flag, Interrupt, Interruption, Reports};
 
 #[cfg(unix)]
 #[path = "common/forked.rs"]
@@ -20,32 +20,23 @@ mod forked;
 #[cfg(unix)]
 use forked::in_a_child;
 
-/// The argument on which this binary tests a call whose thread the OS refuses.
-const REFUSED: &str = "refused";
+/// Set where this binary tests a call whose thread the OS refuses.
+const REFUSED: &str = "INFLIGHT_TEST_REFUSED";
 
 fn main() {
     Python::initialize();
-    if std::env::args().any(|arg| arg == REFUSED) {
+    if std::env::var_os(REFUSED).is_some() {
         return Python::attach(runs_here_without_a_thread);
     }
     // In a process of its own: std reads the stack size once, and 1 PiB is more than any address space holds.
     let refused = Command::new(std::env::current_exe().expect("this binary"))
-        .arg(REFUSED)
+        .env(REFUSED, "1")
         .env("RUST_MIN_STACK", (1_u64 << 50).to_string())
         .status()
         .expect("starts itself");
     assert!(refused.success(), "without a thread: {refused}");
     Python::attach(|py| {
-        // Embedded Python starts without handlers; a timer thread raises SIGINT once the work runs.
-        // raise_signal, not os.kill: on Windows os.kill terminates the process instead of signalling it.
-        py.run(
-            c"import signal, threading\n\
-              signal.signal(signal.SIGINT, signal.default_int_handler)\n\
-              threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,)).start()",
-            None,
-            None,
-        )
-        .expect("installs the handler and the timer");
+        interrupts_soon(py);
         let started = Instant::now();
         let stopped = inflight::interruptible(py, |control| {
             while control.check().is_continue() {
@@ -166,6 +157,35 @@ fn main() {
     });
 }
 
+/// The one scope of a logged call.
+struct Call;
+
+impl std::fmt::Display for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("call")
+    }
+}
+
+impl Reports for Call {
+    type Event = String;
+    fn name(&self) -> &'static str {
+        "call"
+    }
+}
+
+/// Python's own Ctrl-C handler, which embedded Python starts without, and a timer thread that raises SIGINT once the work runs.
+fn interrupts_soon(py: Python<'_>) {
+    // raise_signal, not os.kill: on Windows os.kill terminates the process instead of signalling it.
+    py.run(
+        c"import signal, threading\n\
+          signal.signal(signal.SIGINT, signal.default_int_handler)\n\
+          threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,)).start()",
+        None,
+        None,
+    )
+    .expect("installs the handler and the timer");
+}
+
 /// Where the OS refuses the thread, `work` runs on this one without the GIL, and the one wake after it sees what it sent and the signal (#155).
 fn runs_here_without_a_thread(py: Python<'_>) {
     let spawned = std::thread::Builder::new().spawn(|| ());
@@ -189,14 +209,7 @@ fn runs_here_without_a_thread(py: Python<'_>) {
     assert_eq!(wakes, [[7]]);
 
     // The timer's thread needs the GIL to raise the signal while the work runs.
-    py.run(
-        c"import signal, threading\n\
-          signal.signal(signal.SIGINT, signal.default_int_handler)\n\
-          threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,)).start()",
-        None,
-        None,
-    )
-    .expect("installs the handler and the timer");
+    interrupts_soon(py);
     let signalled = inflight::interruptible(py, |_| {
         std::thread::sleep(Duration::from_millis(500));
         Ok(())
@@ -204,15 +217,30 @@ fn runs_here_without_a_thread(py: Python<'_>) {
     let err = signalled.expect_err("the handler's exception is raised");
     assert!(err.is_instance_of::<PyKeyboardInterrupt>(py), "{err}");
 
+    // A timeout needs no wake.
+    let started = Instant::now();
+    let timed_out = inflight::logged(py, "refused", Some(0.05), |control: Control<'_, Call>| {
+        let outcome = inflight::run(control, Call, |call| {
+            while started.elapsed() < Duration::from_secs(5) {
+                call.check()?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        Ok(outcome.into_result()?)
+    });
+    let err = timed_out.expect_err("the timeout interrupts the work");
+    assert!(err.is_instance_of::<PyTimeoutError>(py), "{err}");
+
     let mut woken = false;
-    let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+    let panic = panic_of(|| {
         let wake = |_: Python<'_>| {
             woken = true;
             Ok(())
         };
-        inflight::interruptible_with(py, wake, |_| -> PyResult<()> { panic!("work's own panic") })
-    }));
-    let panic = panicked.expect_err("the work's panic resumes");
+        let work = |_: &Flag| -> PyResult<()> { panic!("work's own panic") };
+        let _ = inflight::interruptible_with(py, wake, work);
+    });
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"work's own panic"));
     assert!(
         woken,
@@ -244,12 +272,15 @@ fn waits_in_a_forked_child(py: Python<'_>) {
 /// The panic `f` ends in, without the default hook's report of it; a hang of `f` fails the test after 5 s.
 fn panic_of(f: impl FnOnce()) -> Box<dyn Any + Send> {
     let (finished, watched) = mpsc::channel::<()>();
-    let watchdog = std::thread::spawn(move || {
+    // With a stack size of its own, so it starts where `RUST_MIN_STACK` has the OS refuse others.
+    let watchdog = std::thread::Builder::new().stack_size(1 << 20);
+    let watchdog = watchdog.spawn(move || {
         if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(Duration::from_secs(5)) {
             eprintln!("signal: the call hung");
             std::process::exit(1);
         }
     });
+    let watchdog = watchdog.expect("the watchdog starts");
     let hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
     let panicked = panic::catch_unwind(AssertUnwindSafe(f));
