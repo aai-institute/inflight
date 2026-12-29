@@ -114,15 +114,31 @@ impl std::fmt::Display for Interruption {
     }
 }
 
+impl std::error::Error for Interruption {}
+
 /// An error that is either a call's interruption or the algorithm's own.
+///
+/// A standard error can implement [`InterruptingError`] instead of the method.
 pub trait Interrupting: From<Interruption> {
     /// The interruption this error carries, however wrapped; `None` for the algorithm's own error.
     fn interruption(&self) -> Option<Interruption>;
 }
 
-impl Interrupting for Interruption {
+/// A standard error whose interruption is the first [`Interruption`] among itself and its
+/// [`source`](std::error::Error::source)s, which makes it [`Interrupting`].
+///
+/// thiserror's `Interrupted(#[from] Interruption)` is such a source, but not under
+/// `#[error(transparent)]`, which gives the interruption's own source: none. A wrapped error has to
+/// give its interruption as a source too: an `interruption()` it writes itself is not asked.
+pub trait InterruptingError: std::error::Error + From<Interruption> + 'static {}
+
+impl InterruptingError for Interruption {}
+
+impl<E: InterruptingError> Interrupting for E {
     fn interruption(&self) -> Option<Interruption> {
-        Some(*self)
+        let first: &(dyn std::error::Error + 'static) = self;
+        std::iter::successors(Some(first), |error| error.source())
+            .find_map(|error| error.downcast_ref().copied())
     }
 }
 

@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use inflight::{
-    Closed, Ended, Interrupt, Interrupting, Interruption, Level, Listen, Nests, Opened, Progress,
-    Reports,
+    Closed, Ended, Interrupt, InterruptingError, Interruption, Level, Listen, Nests, Opened,
+    Progress, Reports,
 };
 
 /// A scope named by its string, reporting numbered events: the vocabulary most tests need.
@@ -28,26 +28,15 @@ impl Reports for Named {
 pub const CALL: Named = Named("call");
 
 /// An algorithm's error: its own, or the interruption that cut it short.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum Failure {
+    #[error("bad")]
     Bad,
-    Interrupted(Interruption),
+    #[error("interrupted")]
+    Interrupted(#[from] Interruption),
 }
 
-impl From<Interruption> for Failure {
-    fn from(reason: Interruption) -> Self {
-        Failure::Interrupted(reason)
-    }
-}
-
-impl Interrupting for Failure {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Failure::Interrupted(reason) => Some(*reason),
-            Failure::Bad => None,
-        }
-    }
-}
+impl InterruptingError for Failure {}
 
 /// What a [`Recorder`] sends; parent `0` is above the calls' roots.
 #[derive(Clone, Debug, PartialEq)]

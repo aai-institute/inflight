@@ -87,37 +87,26 @@ impl inflight::Reports for Counting {
 
 ## 2. Let your error carry an interruption
 
-`check()?` turns an interruption into your error through `From<Interruption>`. [`Interrupting`](crate::Interrupting) tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other:
+`check()?` turns an interruption into your error through `From<Interruption>`. [`Interrupting`](crate::Interrupting) tells inflight which of your errors *are* that interruption, so the call ends interrupted with them and failed with any other. For a standard error that gives the interruption as its `source()`, or wraps one that does, [`InterruptingError`](crate::InterruptingError) finds it:
 
 ```rust
-use inflight::Interruption;
+use inflight::{InterruptingError, Interruption};
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SolveError {
+    #[error("block {block} is singular")]
     Singular { block: usize },
-    Interrupted(Interruption),
+    #[error("the solve was interrupted")]
+    Interrupted(#[from] Interruption),
 }
 
-impl From<Interruption> for SolveError {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-
-impl inflight::Interrupting for SolveError {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Singular { .. } => None,
-        }
-    }
-}
+impl InterruptingError for SolveError {}
 # use inflight::Interrupting;
 # let reason = Interruption::Requested;
 # assert_eq!(SolveError::from(reason).interruption(), Some(reason));
 ```
 
-An error that wraps another one forwards `interruption()` to it. The two impls must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
+Any other error writes `From<Interruption>` and `interruption()` itself. The two must agree (`E::from(r).interruption() == Some(r)`); debug builds assert it.
 
 ## 3. Take a `Control`
 

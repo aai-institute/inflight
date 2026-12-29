@@ -5,8 +5,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread;
 
 use inflight::{
-    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interrupting, Interruption, Outcome,
-    Scope,
+    run, run_fallible, try_run, Control, Ended, Flag, Halt, Interrupting, InterruptingError,
+    Interruption, Outcome, Scope,
 };
 mod common;
 use common::{Failure, Named, Recorder, CALL};
@@ -93,32 +93,15 @@ fn a_parallel_blocks_own_error_survives_a_sibling_interruption() {
 }
 
 // An outer algorithm's error wraps the inner part's, as any `?` does.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 enum Wrapped {
-    Interrupted(Interruption),
-    Inner(Failure),
+    #[error("interrupted")]
+    Interrupted(#[from] Interruption),
+    #[error("the part failed")]
+    Inner(#[from] Failure),
 }
 
-impl From<Interruption> for Wrapped {
-    fn from(reason: Interruption) -> Self {
-        Self::Interrupted(reason)
-    }
-}
-
-impl From<Failure> for Wrapped {
-    fn from(error: Failure) -> Self {
-        Self::Inner(error)
-    }
-}
-
-impl Interrupting for Wrapped {
-    fn interruption(&self) -> Option<Interruption> {
-        match self {
-            Self::Interrupted(reason) => Some(*reason),
-            Self::Inner(error) => error.interruption(),
-        }
-    }
-}
+impl InterruptingError for Wrapped {}
 
 fn inner_part(scope: &Scope<'_, Named>) -> Result<(), Failure> {
     scope.check()?;
@@ -134,11 +117,11 @@ fn an_interruption_wrapped_by_an_outer_error_ends_the_call_interrupted() {
         CALL,
         |call| -> Result<(), Wrapped> { call.within(Named("part"), |part| Ok(inner_part(part)?)) },
     );
+    let error = result.unwrap_err();
+    assert_eq!(error.interruption(), Some(Interruption::Requested));
     assert_eq!(
-        result,
-        Err(Wrapped::Inner(Failure::Interrupted(
-            Interruption::Requested
-        )))
+        error,
+        Wrapped::Inner(Failure::Interrupted(Interruption::Requested))
     );
 }
 
@@ -337,13 +320,11 @@ fn a_swallowed_interruption_is_caught_in_debug_builds() {
 // Its `From<Interruption>` and `interruption()` disagree: the call's interruption would surface,
 // silently, as the algorithm's own error.
 #[derive(Debug)]
-enum Lossy {
-    Own,
-}
+struct Lossy;
 
 impl From<Interruption> for Lossy {
     fn from(_: Interruption) -> Self {
-        Lossy::Own
+        Self
     }
 }
 
@@ -355,14 +336,36 @@ impl Interrupting for Lossy {
 
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "Interrupting"))]
-fn an_error_that_loses_the_interruption_is_caught_in_debug_builds() {
-    let flag = Flag::default();
-    flag.raise(Interruption::Requested);
-    let result: Result<(), Lossy> = try_run(Control::new(&flag, &()), CALL, |call| {
-        call.within(Named("part"), |part| {
-            part.check()?;
-            Ok(())
-        })
+fn an_error_that_loses_the_interruption_is_caught_in_a_call_that_completes() {
+    let result: Result<(), Lossy> =
+        try_run(Control::default(), CALL, |_: &Scope<'_, Named>| Ok(()));
+    assert!(result.is_ok());
+}
+
+// Loses its deadline alone.
+#[derive(Debug)]
+struct TimesOut(Option<Interruption>);
+
+impl From<Interruption> for TimesOut {
+    fn from(reason: Interruption) -> Self {
+        Self((reason != Interruption::Deadline).then_some(reason))
+    }
+}
+
+impl Interrupting for TimesOut {
+    fn interruption(&self) -> Option<Interruption> {
+        self.0
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "Interrupting"))]
+fn an_error_that_loses_one_reason_is_caught_in_a_call_it_interrupts() {
+    let flag = Flag::new();
+    flag.raise(Interruption::Deadline);
+    let result = try_run(Control::new(&flag, &()), CALL, |call: &Scope<'_, Named>| {
+        call.check()?;
+        Ok::<_, TimesOut>(())
     });
-    assert!(matches!(result, Err(Lossy::Own)));
+    assert!(result.is_err());
 }
