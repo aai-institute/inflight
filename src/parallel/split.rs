@@ -370,7 +370,7 @@ fn claimed<P: Split, E: Send>(
 }
 
 /// `work` on each of `n` tasks at once.
-fn workers(n: usize, work: &(impl Fn() + Sync)) {
+pub(super) fn workers(n: usize, work: &(impl Fn() + Sync)) {
     if n <= 1 {
         return work();
     }

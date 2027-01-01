@@ -1,10 +1,11 @@
 //! How many threads a computation may use, and how a loop splits under that budget.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-use rayon::prelude::*;
-
-use super::pool;
+use super::{pool, split::workers, Split};
+use crate::observe::lock;
 
 /// The threads a computation may use; no result's bits depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,29 +79,6 @@ impl Threads {
     }
 }
 
-/// The tasks rayon's halving cuts `len` items into, halving while both halves keep `min`: the
-/// pieces of a level take two lengths a unit apart, so it counts them level by level.
-fn halved(len: usize, min: usize) -> usize {
-    let min = min.max(1);
-    // `short` items in `shorts` pieces and one more in `longs`; `tasks` the pieces left unhalved.
-    let (mut short, mut shorts, mut longs, mut tasks) = (len, 1, 0, 0);
-    loop {
-        // A long piece halves into `short.div_ceil(2)` and more.
-        if short.div_ceil(2) < min || (longs == 0 && short / 2 < min) {
-            return tasks + shorts + longs;
-        }
-        if short / 2 < min {
-            tasks += shorts;
-            shorts = 0;
-        }
-        (shorts, longs) = match short % 2 {
-            0 => (2 * shorts + longs, longs),
-            _ => (shorts, shorts + 2 * longs),
-        };
-        short /= 2;
-    }
-}
-
 /// Items per piece when `len` items split into at most `tasks` pieces of at least `grain`, and at
 /// least one.
 pub(crate) fn bounded_per(len: usize, grain: usize, tasks: usize) -> usize {
@@ -122,75 +100,100 @@ impl Schedule {
     /// [`for_each_chunk`](Threads::for_each_chunk), whose loop over a chunk is the caller's own: a
     /// gather of 160M `f64` through a grouped panel's row order, at 4 threads, takes 0.14 s in
     /// chunks ([`Permutation::gather`](super::Permutation::gather)) against 0.16 s here.
-    pub fn map<X: Send, R: Send, P>(
+    pub fn map<X: Send, R: Send>(
         &self,
-        items: P,
+        items: impl IntoIterator<Item = X>,
         f: impl Fn(usize, X, Threads) -> R + Sync,
-    ) -> Vec<R>
-    where
-        P: IntoParallelIterator<Item = X> + IntoIterator<Item = X>,
-        <P as IntoParallelIterator>::Iter: IndexedParallelIterator,
-    {
+    ) -> Vec<R> {
         self.map_init(|| (), items, move |(), k, x, threads| f(k, x, threads))
     }
 
     /// As [`map`](Self::map), each task reusing one `init()` across its items.
-    pub fn map_init<S, X: Send, R: Send, P>(
+    ///
+    /// A task done with its run of items takes over half of another's, so heavy ones side by side run
+    /// at once.
+    pub fn map_init<S, X: Send, R: Send>(
         &self,
         init: impl Fn() -> S + Sync,
-        items: P,
+        items: impl IntoIterator<Item = X>,
         f: impl Fn(&mut S, usize, X, Threads) -> R + Sync,
-    ) -> Vec<R>
-    where
-        P: IntoParallelIterator<Item = X> + IntoIterator<Item = X>,
-        <P as IntoParallelIterator>::Iter: IndexedParallelIterator,
-    {
-        if self.threads.tasks() <= 1 {
+    ) -> Vec<R> {
+        let (items, grain) = (Vec::from_iter(items), self.grain.max(1));
+        let count = items.len();
+        let tasks = self.threads.tasks().min(count.div_ceil(grain));
+        if tasks <= 1 {
             let mut s = init();
-            return (IntoIterator::into_iter(items).enumerate())
+            return (items.into_iter().enumerate())
                 .map(|(k, x)| f(&mut s, k, x, self.threads))
                 .collect();
         }
-        let items = IntoParallelIterator::into_par_iter(items);
-        let count = items.len();
-        // Unsplit, one task runs every item under the whole budget. Rayon halves a range only
-        // while both halves keep the minimum, so a count's own length could stop at half its tasks
-        // (2441 items under four: two of 1220) or, short, split to single items: a count takes the
-        // least minimum whose halving cuts no more tasks than it runs.
-        let (min_len, within_task) = match self.threads.per_task(count, self.grain) {
-            None => (count.max(1), self.threads),
-            Some(per) => match self.threads {
-                Threads::All => (per, self.threads.within_task(count.div_ceil(per))),
-                Threads::Count(_) => {
-                    // Fewer tasks as the minimum grows; one at `count`.
-                    let tasks = self.threads.tasks();
-                    let (mut min, mut fits) = (self.grain.max(1), count);
-                    while min < fits {
-                        let mid = min + (fits - min) / 2;
-                        match halved(count, mid) <= tasks {
-                            true => fits = mid,
-                            false => min = mid + 1,
-                        }
-                    }
-                    (min, self.threads.within_task(halved(count, min)))
+        let within_task = self.threads.within_task(tasks);
+        // Items and results stay where they are, each run a part of both: moved into slots and out
+        // again on one thread, 50,000 items of a microsecond took 1.3 times as long on four.
+        let mut items: Vec<_> = items.into_iter().map(Some).collect();
+        let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(count).collect();
+        let runs = Runs::new((0..count, &mut items[..], &mut out[..]), tasks);
+        let started = AtomicUsize::new(0);
+        workers(tasks, &|| {
+            let (mut s, task) = (init(), started.fetch_add(1, Ordering::Relaxed));
+            while let Some((ks, items, results)) = runs.claim(task, grain) {
+                for ((k, item), result) in ks.zip(items).zip(results) {
+                    *result = item.take().map(|x| f(&mut s, k, x, within_task));
                 }
-            },
-        };
-        // Exactly sized: collect's reserve rounds a few items up to 4.
-        let mut out = Vec::with_capacity(count);
-        // Each task's state carries `&f`: an op capturing `&f` reloads it on every item, and one
-        // owning `f` would ask `Send` of it. The op moves the budget in, and `map` its `f` into
-        // its wrapper, for the same load.
-        items
-            .enumerate()
-            .with_min_len(min_len)
-            .map_init(
-                || (&f, init()),
-                move |(f, s), (k, x)| f(s, k, x, within_task),
-            )
-            .collect_into_vec(&mut out);
+            }
+        });
+        let mut out: Vec<R> = out.into_iter().flatten().collect();
+        out.shrink_to_fit();
         out
     }
+}
+
+/// What is left to each task: a run of neighbours, whose data tend to share cache lines.
+struct Runs<P>(Vec<Mutex<P>>);
+
+impl<P: Split + Default> Runs<P> {
+    /// `input` in `tasks` runs of about equal length.
+    fn new(input: P, tasks: usize) -> Self {
+        let mut rest = input;
+        let run = |left| {
+            let mid = rest.n_items() / left;
+            Mutex::new(take_front(&mut rest, mid))
+        };
+        Self((1..=tasks).rev().map(run).collect())
+    }
+
+    /// The next `grain` items of `task`'s run, or once that is done, of the back half of the longest
+    /// run left, all of one no longer than `grain`; `None` where every run is done.
+    fn claim(&self, task: usize, grain: usize) -> Option<P> {
+        loop {
+            {
+                let mut own = lock(&self.0[task]);
+                let n = own.n_items();
+                if n > 0 {
+                    return Some(take_front(&mut *own, grain.min(n)));
+                }
+            }
+            let (longest, _) = (self.0.iter())
+                .map(|run| (run, lock(run).n_items()))
+                .filter(|&(_, n)| n > 0)
+                .max_by_key(|&(_, n)| n)?;
+            let taken = {
+                let mut run = lock(longest);
+                let n = run.n_items();
+                let kept = take_front(&mut *run, if n <= grain { 0 } else { n / 2 });
+                std::mem::replace(&mut *run, kept)
+            };
+            // Empty where another task was faster: then look again.
+            *lock(&self.0[task]) = taken;
+        }
+    }
+}
+
+/// The first `mid` items of `input`, which keeps the rest.
+fn take_front<P: Split + Default>(input: &mut P, mid: usize) -> P {
+    let (front, rest) = std::mem::take(input).split_at(mid);
+    *input = rest;
+    front
 }
 
 #[cfg(test)]
@@ -284,31 +287,15 @@ mod tests {
         assert_eq!(serial, [count(4), count(4)]);
     }
 
-    #[test]
-    fn halving_counts_the_tasks_rayon_cuts() {
-        fn direct(len: usize, min: usize) -> usize {
-            match len / 2 >= min.max(1) {
-                true => direct(len / 2, min) + direct(len - len / 2, min),
-                false => 1,
-            }
-        }
-        for len in 0..300 {
-            for min in 0..40 {
-                assert_eq!(super::halved(len, min), direct(len, min), "{len} at {min}");
-            }
-        }
-    }
-
-    /// A count runs as many tasks at once as rayon's halving can cut within it, never more, each
-    /// under its share: four of four where four don't divide the length, not two; two of three;
-    /// and at short lengths three of seven items under four, not seven.
+    /// A count runs its tasks at once, never more, each under its share, whether or not it is a power
+    /// of two or divides the length.
     #[test]
     fn a_count_runs_its_tasks_at_once() {
         use crate::parallel::count::{counted, peak};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
         let cases = [(4, 2441, 4), (4, 2442, 4), (4, 2443, 4), (4, 2444, 4)];
-        let short = [(3, 2441, 2), (4, 3, 3), (4, 7, 3), (3, 7, 3)];
+        let short = [(3, 2441, 3), (4, 3, 3), (4, 7, 4), (3, 7, 3)];
         for (n, len, want) in cases.into_iter().chain(short) {
             let arrived = AtomicUsize::new(0);
             let mut budgets = Vec::new();
@@ -338,6 +325,49 @@ mod tests {
             assert_eq!(most, want, "len {len} under {n}");
             let share = count(n).within_task(want);
             assert!(budgets.iter().all(|&b| b == share), "len {len} under {n}");
+        }
+    }
+
+    /// Four heavy items ahead of many light ones run at once: each waits to see all four started,
+    /// which it cannot where one task holds two of them.
+    #[test]
+    fn heavy_neighbours_run_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        for threads in [Threads::All, count(4)] {
+            let started = AtomicUsize::new(0);
+            let together = in_pool(4, || {
+                threads.schedule(1).map(0..1000, |k, x, _| {
+                    assert_eq!(k, x);
+                    if k >= 4 {
+                        return true;
+                    }
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while started.load(Ordering::SeqCst) < 4 && Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                    Instant::now() < deadline
+                })
+            });
+            assert_eq!(together, [true; 1000], "{threads:?}");
+        }
+    }
+
+    /// Whoever claims them, every item comes once, at any grain.
+    #[test]
+    fn runs_hand_out_every_item_once() {
+        for (n, tasks) in [(0, 2), (1, 4), (7, 3), (1000, 4), (1001, 7)] {
+            for grain in [1, 3, 400, usize::MAX] {
+                let runs = Runs::new(0..n, tasks);
+                let mut seen = vec![0; n];
+                // The first task claims twice as often as the others together.
+                let mut turn = (0..tasks).flat_map(|t| [0, 0, t]).cycle();
+                while let Some(claimed) = runs.claim(turn.next().unwrap(), grain) {
+                    seen[claimed].iter_mut().for_each(|x| *x += 1);
+                }
+                assert_eq!(seen, vec![1; n], "{n} on {tasks} by {grain}");
+            }
         }
     }
 

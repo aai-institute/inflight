@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Schedule::map` and `map_init` hand a task its next items once it is done with the last: heavy items side by side run at once, where they could share a task and leave the other threads idle, and a count that is not a power of two uses all its threads. The items may come from any iterator, not only one rayon can split.
+
 ## [0.9.5] - 2026-12-29
 
 ### Fixed
